@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>表情包含义库</title>
+<style>
+  /* 颜色与字体全部走宿主注入的 --maibot-* 变量，随宿主主题（含暗色）切换。 */
+  body { margin: 0; padding: 16px; font-family: var(--maibot-font-body, system-ui, sans-serif); }
+  h1 { font-size: 18px; margin: 0; }
+  .page-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .summary { color: var(--maibot-muted, #6b7280); font-size: 13px; }
+  .spacer { flex: 1; }
+  .card {
+    background: var(--maibot-surface, #fff);
+    border: 1px solid var(--maibot-border, #e5e7eb);
+    border-radius: var(--maibot-radius, 10px);
+  }
+  .prompt-card { padding: 14px 16px; margin-bottom: 12px; }
+  .prompt-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .prompt-head strong { font-size: 14px; }
+  .prompt-body { margin-top: 10px; }
+  .prompt-body textarea { width: 100%; box-sizing: border-box; min-height: 96px; resize: vertical; }
+  .hint { color: var(--maibot-muted, #6b7280); font-size: 12px; margin: 6px 0; line-height: 1.5; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  .toolbar label { font-size: 13px; color: var(--maibot-muted, #6b7280); }
+  .toolbar select, .toolbar input { max-width: 180px; }
+  .selection-bar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 12px; margin-bottom: 10px; font-size: 13px;
+    background: var(--maibot-soft, #f3f4f6);
+    border: 1px solid var(--maibot-border, #e5e7eb);
+    border-radius: var(--maibot-radius, 10px);
+  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+  .emoji-card { padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .emoji-card.banned { opacity: .72; }
+  .thumb {
+    position: relative; aspect-ratio: 1; display: flex; align-items: center; justify-content: center;
+    background: var(--maibot-soft, #f3f4f6); border-radius: calc(var(--maibot-radius, 10px) - 2px);
+    overflow: hidden;
+  }
+  .thumb img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  .thumb .placeholder { color: var(--maibot-muted, #9ca3af); font-size: 12px; padding: 8px; text-align: center; }
+  .thumb-badges { position: absolute; right: 6px; top: 6px; display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+  .thumb-badges .maibot-badge { font-size: 11px; padding: 1px 6px; }
+  .badge-ban { background: var(--maibot-danger, #b91c1c); color: #fff; border-color: transparent; }
+  .select-box { position: absolute; left: 6px; top: 6px; width: 18px; height: 18px; accent-color: var(--maibot-primary, #2563eb); }
+  .desc { font-size: 12px; color: var(--maibot-muted, #6b7280); word-break: break-all; }
+  .meaning { font-size: 13px; line-height: 1.55; word-break: break-all; white-space: pre-wrap; }
+  .meaning-edit textarea { width: 100%; box-sizing: border-box; min-height: 84px; resize: vertical; font-size: 13px; }
+  .stats { font-size: 12px; color: var(--maibot-muted, #6b7280); display: grid; gap: 2px; }
+  .card-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .card-actions .maibot-button { padding: 4px 10px; font-size: 12px; }
+  .pagination { display: flex; align-items: center; gap: 10px; justify-content: center; margin: 16px 0 8px; font-size: 13px; flex-wrap: wrap; }
+  .state-text { padding: 40px 0; text-align: center; color: var(--maibot-muted, #6b7280); font-size: 14px; }
+  #toast {
+    position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+    max-width: min(92vw, 560px); padding: 10px 16px; font-size: 13px; line-height: 1.5;
+    background: var(--maibot-surface, #fff); color: var(--maibot-foreground, #111);
+    border: 1px solid var(--maibot-border, #e5e7eb); border-radius: var(--maibot-radius, 10px);
+    box-shadow: 0 4px 16px rgba(0,0,0,.18); display: none; z-index: 10;
+  }
+  #toast.error { border-color: var(--maibot-danger, #b91c1c); }
+  details.defaults { margin-top: 8px; font-size: 12px; color: var(--maibot-muted, #6b7280); }
+  details.defaults pre { white-space: pre-wrap; word-break: break-all; font-family: var(--maibot-font-mono, monospace); margin: 6px 0 0; }
+  .disabled-note { padding: 8px 12px; margin-bottom: 10px; font-size: 13px; border: 1px solid var(--maibot-border, #e5e7eb); border-radius: var(--maibot-radius, 10px); background: var(--maibot-soft, #f3f4f6); }
+</style>
+</head>
+<body class="maibot-page">
+  <div class="page-head">
+    <h1>表情包含义库</h1>
+    <span class="summary" id="summary"></span>
+    <span class="spacer"></span>
+    <button class="maibot-button" id="refresh-btn" type="button">刷新</button>
+  </div>
+
+  <div class="disabled-note" id="disabled-note" hidden>含义库功能已在插件配置中关闭：新消息不再附加含义，但仍可在此浏览与维护已有记录。</div>
+
+  <section class="card prompt-card">
+    <div class="prompt-head">
+      <strong>生成提示词</strong>
+      <span class="maibot-badge" id="prompt-source">读取中</span>
+      <span class="spacer"></span>
+      <button class="maibot-button" id="prompt-toggle" type="button" aria-expanded="false">展开</button>
+    </div>
+    <div class="prompt-body" id="prompt-body" hidden>
+      <textarea class="maibot-input" id="prompt-text" maxlength="4000" placeholder="描述你希望视觉模型如何概括表情包内容"></textarea>
+      <p class="hint">保存后作为「页面覆盖」优先生效；清空并保存则回退到插件配置里的提示词，配置也为空时用内置默认。动图会在提示词后自动附加时序拼图的阅读说明。</p>
+      <div class="card-actions">
+        <button class="maibot-button maibot-button-primary" id="prompt-save" type="button">保存提示词</button>
+        <button class="maibot-button" id="prompt-clear" type="button">清除页面覆盖</button>
+      </div>
+      <details class="defaults">
+        <summary>查看内置默认提示词</summary>
+        <pre id="prompt-default"></pre>
+      </details>
+    </div>
+  </section>
+
+  <div class="toolbar">
+    <label for="sort-by">排序</label>
+    <select class="maibot-select" id="sort-by">
+      <option value="created_at">收录时间</option>
+      <option value="use_count">使用次数</option>
+      <option value="last_used_at">最后使用</option>
+    </select>
+    <button class="maibot-button" id="order-btn" type="button" title="切换正序/倒序">倒序 ↓</button>
+    <label for="status-filter">状态</label>
+    <select class="maibot-select" id="status-filter">
+      <option value="all">全部</option>
+      <option value="normal">正常</option>
+      <option value="banned">已禁用</option>
+    </select>
+    <input class="maibot-input" id="keyword" type="search" maxlength="200" placeholder="搜索描述或含义…">
+    <button class="maibot-button" id="search-btn" type="button">搜索</button>
+  </div>
+
+  <div class="selection-bar" id="selection-bar" hidden>
+    <span id="selection-count"></span>
+    <button class="maibot-button maibot-button-primary" id="batch-regen" type="button">批量重生成</button>
+    <button class="maibot-button" id="selection-clear" type="button">清空选择</button>
+    <span class="hint" style="margin:0">重生成在后台按批次进行，完成后点「刷新」查看。</span>
+  </div>
+
+  <div class="grid" id="grid"></div>
+  <div class="state-text" id="state-text">读取中…</div>
+
+  <nav class="pagination">
+    <button class="maibot-button" id="prev-btn" type="button">上一页</button>
+    <span id="page-info"></span>
+    <button class="maibot-button" id="next-btn" type="button">下一页</button>
+  </nav>
+
+  <div id="toast" role="status"></div>
+
+<script type="module">
+  const $ = (id) => document.getElementById(id);
+  const grid = $("grid"), stateText = $("state-text"), toast = $("toast");
+
+  const state = {
+    sortBy: "created_at", order: "desc", status: "all", keyword: "",
+    page: 1, pageSize: 24, total: 0, items: [], available: true,
+    selected: new Set(),
+  };
+  const imageCache = new Map();          // hash -> {url, thumbnail}（跨分页缓存，限长）
+  const cardByHash = new Map();          // hash -> 卡片元素
+  const IMAGE_CACHE_MAX = 300;
+  const REGEN_CHUNK = 200;               // 与 webui.json 的 max_items 一致
+
+  /* ---------- 宿主桥：同一插件最多 2 个在途请求，这里排队转发 ---------- */
+  const pending = [];
+  let active = 0;
+  function bridge(kind, name, args = {}) {
+    return new Promise((resolve, reject) => {
+      pending.push({ kind, name, args, resolve, reject });
+      pump();
+    });
+  }
+  function pump() {
+    while (active < 2 && pending.length) {
+      const task = pending.shift();
+      active++;
+      const call = task.kind === "query" ? window.maibot.query : window.maibot.action;
+      call(task.name, task.args).then(task.resolve, task.reject).finally(() => { active--; pump(); });
+    }
+  }
+  const query = (name, args) => bridge("query", name, args);
+  const action = (name, args) => bridge("action", name, args);
+
+  /* ---------- 展示辅助 ---------- */
+  let toastTimer = 0;
+  function showToast(message, isError = false) {
+    toast.textContent = message;
+    toast.classList.toggle("error", isError);
+    toast.style.display = "block";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.style.display = "none"; }, isError ? 6000 : 3500);
+  }
+  function formatTime(ts) {
+    if (!ts || ts <= 0) return "—";
+    return new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false });
+  }
+  function mimeOf(format) {
+    return { gif: "image/gif", png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", webp: "image/webp" }[format] || "image/png";
+  }
+  function setStateText(text) {
+    stateText.textContent = text;
+    stateText.hidden = !text;
+  }
+
+  /* ---------- 列表 ---------- */
+  async function loadList() {
+    setStateText("读取中…");
+    try {
+      const result = await query("list", {
+        sort_by: state.sortBy, order: state.order, page: state.page,
+        page_size: state.pageSize, status: state.status, keyword: state.keyword,
+      });
+      state.available = result.available !== false;
+      state.total = result.total || 0;
+      state.items = result.items || [];
+      $("disabled-note").hidden = result.enabled !== false;
+      if (!state.available) {
+        grid.replaceChildren();
+        setStateText("含义库不可用（插件未启用含义库或初始化失败），请查看插件日志。");
+      } else if (!state.items.length) {
+        grid.replaceChildren();
+        setStateText(state.total ? "本页没有记录" : "暂无收录记录");
+      } else {
+        setStateText("");
+        renderGrid();
+      }
+      renderSummary();
+      renderPagination();
+      renderSelectionBar();
+    } catch (err) {
+      grid.replaceChildren();
+      setStateText("读取失败：" + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  function renderSummary() {
+    const banned = state.items.filter((item) => item.is_ban).length;
+    $("summary").textContent = state.available
+      ? `共 ${state.total} 条记录${state.status === "all" && banned ? `（本页含 ${banned} 条已禁用）` : ""}`
+      : "";
+  }
+  function renderPagination() {
+    const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
+    $("page-info").textContent = `第 ${state.page} / ${pages} 页 · 共 ${state.total} 条`;
+    $("prev-btn").disabled = state.page <= 1;
+    $("next-btn").disabled = state.page >= pages;
+  }
+
+  /* ---------- 卡片 ---------- */
+  function renderGrid() {
+    cardByHash.clear();
+    const fragment = document.createDocumentFragment();
+    for (const item of state.items) fragment.append(createCard(item));
+    grid.replaceChildren(fragment);
+    observeThumbs();
+  }
+
+  function createCard(item) {
+    const card = document.createElement("article");
+    card.className = "card emoji-card" + (item.is_ban ? " banned" : "");
+    cardByHash.set(item.image_hash, card);
+
+    // 图片区（懒加载）
+    const thumb = document.createElement("div");
+    thumb.className = "thumb";
+    thumb.dataset.hash = item.image_hash;
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "select-box";
+    checkbox.checked = state.selected.has(item.image_hash);
+    checkbox.title = "选择以批量重生成";
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) state.selected.add(item.image_hash);
+      else state.selected.delete(item.image_hash);
+      renderSelectionBar();
+    });
+    const badges = document.createElement("div");
+    badges.className = "thumb-badges";
+    if (item.image_format) badges.append(badge(item.image_format.toUpperCase()));
+    if (item.is_ban) { const b = badge("已禁用"); b.classList.add("badge-ban"); badges.append(b); }
+    thumb.append(checkbox, badges, placeholder("加载中…"));
+    card.append(thumb);
+
+    // 宿主描述标签
+    const desc = document.createElement("div");
+    desc.className = "desc";
+    desc.textContent = item.description ? `标签：${item.description}` : "标签未生成";
+    desc.title = item.image_hash;
+    card.append(desc);
+
+    // 含义正文 / 编辑区
+    const meaning = document.createElement("div");
+    meaning.className = "meaning";
+    meaning.textContent = item.meaning;
+    card.append(meaning);
+
+    // 统计
+    const stats = document.createElement("div");
+    stats.className = "stats";
+    stats.append(
+      statLine(`收录：${formatTime(item.created_at)}`),
+      statLine(`使用：${item.use_count} 次`),
+      statLine(`最后使用：${item.last_used_at > 0 ? formatTime(item.last_used_at) : "从未"}`),
+    );
+    card.append(stats);
+
+    // 操作
+    const actions = document.createElement("div");
+    actions.className = "card-actions";
+    const editBtn = button("编辑含义", () => enterEdit(card, item, meaning, editBtn));
+    const banBtn = button(item.is_ban ? "启用" : "禁用", () => toggleBan(item, banBtn), item.is_ban ? "" : "danger");
+    const regenBtn = button("重生成", () => regenerate([item.image_hash], regenBtn));
+    actions.append(editBtn, banBtn, regenBtn);
+    card.append(actions);
+    return card;
+  }
+
+  function badge(text) {
+    const span = document.createElement("span");
+    span.className = "maibot-badge";
+    span.textContent = text;
+    return span;
+  }
+  function placeholder(text) {
+    const div = document.createElement("div");
+    div.className = "placeholder";
+    div.textContent = text;
+    return div;
+  }
+  function statLine(text) {
+    const div = document.createElement("div");
+    div.textContent = text;
+    return div;
+  }
+  function button(text, onClick, variant = "") {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "maibot-button" + (variant ? ` maibot-button-${variant}` : "");
+    btn.textContent = text;
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function replaceCard(item) {
+    const old = cardByHash.get(item.image_hash);
+    if (!old) return;
+    const fresh = createCard(item);
+    old.replaceWith(fresh);
+    observeThumbs();
+  }
+
+  /* ---------- 图片懒加载 ---------- */
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const thumb = entry.target;
+      observer.unobserve(thumb);
+      loadThumb(thumb);
+    }
+  }, { rootMargin: "200px" });
+
+  function observeThumbs() {
+    for (const thumb of grid.querySelectorAll(".thumb")) {
+      if (!thumb.dataset.loaded) observer.observe(thumb);
+    }
+  }
+
+  async function loadThumb(thumb) {
+    const hash = thumb.dataset.hash;
+    const show = (node) => {
+      thumb.dataset.loaded = "1";
+      const old = thumb.querySelector("img, .placeholder");
+      if (old) old.replaceWith(node);
+    };
+    const cached = imageCache.get(hash);
+    if (cached) { show(imageNode(cached.url)); markThumbnail(thumb, cached.thumbnail); return; }
+    try {
+      const result = await query("image", { image_hash: hash });
+      if (!result.image_base64) { show(placeholder("图片不可用（文件不在本机或已清理）")); return; }
+      const url = `data:${mimeOf(result.image_format)};base64,${result.image_base64}`;
+      imageCache.set(hash, { url, thumbnail: !!result.thumbnail });
+      if (imageCache.size > IMAGE_CACHE_MAX) imageCache.delete(imageCache.keys().next().value);
+      show(imageNode(url));
+      markThumbnail(thumb, result.thumbnail);
+    } catch {
+      show(placeholder("图片读取失败"));
+    }
+  }
+  function markThumbnail(thumb, isThumbnail) {
+    if (!isThumbnail) return;
+    const badges = thumb.querySelector(".thumb-badges");
+    if (badges && !badges.dataset.thumbMarked) {
+      badges.dataset.thumbMarked = "1";
+      badges.append(badge("缩略图"));
+    }
+  }
+  function imageNode(src) {
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "表情包";
+    img.loading = "lazy";
+    return img;
+  }
+
+  /* ---------- 编辑含义 ---------- */
+  function enterEdit(card, item, meaningNode, editBtn) {
+    if (card.querySelector(".meaning-edit")) return;
+    const wrap = document.createElement("div");
+    wrap.className = "meaning-edit";
+    const textarea = document.createElement("textarea");
+    textarea.className = "maibot-input";
+    textarea.maxLength = 1000;
+    textarea.value = item.meaning;
+    const row = document.createElement("div");
+    row.className = "card-actions";
+    const saveBtn = button("保存", async () => {
+      const text = textarea.value.trim();
+      if (!text) { showToast("含义不能为空", true); return; }
+      saveBtn.disabled = true;
+      try {
+        const result = await action("update_meaning", { image_hash: item.image_hash, meaning: text });
+        if (result.updated) {
+          item.meaning = " ".join(text.split(/\s+/));
+          showToast("含义已保存");
+          replaceCard(item);
+        } else {
+          showToast("保存失败：" + (result.reason || "记录不存在"), true);
+          saveBtn.disabled = false;
+        }
+      } catch (err) {
+        showToast("保存失败：" + err.message, true);
+        saveBtn.disabled = false;
+      }
+    }, "primary");
+    const cancelBtn = button("取消", () => { wrap.remove(); meaningNode.hidden = false; editBtn.disabled = false; });
+    row.append(saveBtn, cancelBtn);
+    wrap.append(textarea, row);
+    meaningNode.hidden = true;
+    editBtn.disabled = true;
+    meaningNode.after(wrap);
+    textarea.focus();
+  }
+
+  /* ---------- 禁用 / 启用 ---------- */
+  async function toggleBan(item, banBtn) {
+    banBtn.disabled = true;
+    try {
+      const result = await action(item.is_ban ? "unban" : "ban", { image_hash: item.image_hash, banned: !item.is_ban });
+      if (result.updated) {
+        item.is_ban = !!result.is_ban;
+        showToast(item.is_ban ? "已禁用：插件不再为该表情包提供含义（记录保留）" : "已启用：含义恢复提供");
+        if (state.status !== "all" && ((state.status === "banned") !== item.is_ban)) {
+          await loadList();   // 当前筛选下它不该再出现
+        } else {
+          replaceCard(item);
+          renderSummary();
+        }
+      } else {
+        showToast("操作失败：" + (result.reason || "记录不存在"), true);
+        banBtn.disabled = false;
+      }
+    } catch (err) {
+      showToast("操作失败：" + err.message, true);
+      banBtn.disabled = false;
+    }
+  }
+
+  /* ---------- 重生成（单条 / 批量） ---------- */
+  async function regenerate(hashes, btn) {
+    if (btn) btn.disabled = true;
+    let queued = 0, skippedBanned = 0, skippedMissing = 0;
+    try {
+      for (let start = 0; start < hashes.length; start += REGEN_CHUNK) {
+        const result = await action("regenerate", { image_hashes: hashes.slice(start, start + REGEN_CHUNK) });
+        queued += result.queued || 0;
+        skippedBanned += result.skipped_banned || 0;
+        skippedMissing += result.skipped_missing || 0;
+      }
+      const parts = [`已加入生成队列 ${queued} 条`];
+      if (skippedBanned) parts.push(`跳过已禁用 ${skippedBanned} 条`);
+      if (skippedMissing) parts.push(`跳过不存在 ${skippedMissing} 条`);
+      showToast(parts.join("，") + "。后台按批次生成，稍后点「刷新」查看结果。");
+    } catch (err) {
+      showToast("重生成请求失败：" + err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderSelectionBar() {
+    const count = state.selected.size;
+    $("selection-bar").hidden = count === 0;
+    $("selection-count").textContent = `已选 ${count} 项`;
+  }
+
+  /* ---------- 提示词 ---------- */
+  const SOURCE_LABEL = { override: "页面覆盖", config: "插件配置", default: "内置默认" };
+  async function loadPrompt() {
+    try {
+      const result = await query("prompt");
+      $("prompt-text").value = result.effective || "";
+      $("prompt-source").textContent = SOURCE_LABEL[result.source] || result.source;
+      $("prompt-default").textContent = result.default_prompt || "";
+    } catch (err) {
+      $("prompt-source").textContent = "读取失败";
+    }
+  }
+  async function savePrompt(text) {
+    try {
+      const result = await action("set_prompt", { prompt: text });
+      if (result.saved) {
+        showToast(text.trim() ? "提示词已保存，之后生成的含义将使用它" : "已清除页面覆盖，回退到插件配置/内置提示词");
+        await loadPrompt();
+      } else {
+        showToast("保存失败：" + (result.reason || "含义库不可用"), true);
+      }
+    } catch (err) {
+      showToast("保存失败：" + err.message, true);
+    }
+  }
+
+  /* ---------- 事件绑定 ---------- */
+  $("refresh-btn").addEventListener("click", () => { loadList(); loadPrompt(); });
+  $("sort-by").addEventListener("change", (event) => { state.sortBy = event.target.value; state.page = 1; loadList(); });
+  $("order-btn").addEventListener("click", () => {
+    state.order = state.order === "desc" ? "asc" : "desc";
+    $("order-btn").textContent = state.order === "desc" ? "倒序 ↓" : "正序 ↑";
+    state.page = 1;
+    loadList();
+  });
+  $("status-filter").addEventListener("change", (event) => { state.status = event.target.value; state.page = 1; loadList(); });
+  $("search-btn").addEventListener("click", () => { state.keyword = $("keyword").value.trim(); state.page = 1; loadList(); });
+  $("keyword").addEventListener("keydown", (event) => { if (event.key === "Enter") $("search-btn").click(); });
+  $("prev-btn").addEventListener("click", () => { if (state.page > 1) { state.page--; loadList(); } });
+  $("next-btn").addEventListener("click", () => { state.page++; loadList(); });
+  $("batch-regen").addEventListener("click", () => regenerate([...state.selected], $("batch-regen")));
+  $("selection-clear").addEventListener("click", () => {
+    state.selected.clear();
+    for (const box of grid.querySelectorAll(".select-box")) box.checked = false;
+    renderSelectionBar();
+  });
+  $("prompt-toggle").addEventListener("click", () => {
+    const body = $("prompt-body");
+    body.hidden = !body.hidden;
+    $("prompt-toggle").textContent = body.hidden ? "展开" : "收起";
+    $("prompt-toggle").setAttribute("aria-expanded", String(!body.hidden));
+  });
+  $("prompt-save").addEventListener("click", () => savePrompt($("prompt-text").value));
+  $("prompt-clear").addEventListener("click", () => savePrompt(""));
+
+  /* ---------- 启动 ---------- */
+  try {
+    await window.maibot.ready;
+    await Promise.all([loadList(), loadPrompt()]);
+  } catch (err) {
+    setStateText("页面初始化失败：" + (err && err.message ? err.message : String(err)));
+  }
+</script>
+</body>
+</html>

@@ -21,6 +21,7 @@ implementation = importlib.import_module(NAME + ".plugin")
 takeover = importlib.import_module(NAME + ".modules.post_process_takeover")
 processing = importlib.import_module(NAME + ".post_processing")
 rules = importlib.import_module(NAME + ".text_rules")
+emoji_selection = importlib.import_module(NAME + ".modules.emoji_selection")
 
 
 @pytest.fixture
@@ -44,6 +45,176 @@ def outbound(text, *, anchor=None):
     if anchor:
         message["reply_to"] = anchor
     return message
+
+
+def sticker(*, self_sent):
+    return {
+        "session_id": "chat", "message_id": "sticker", "scope": "group", "account_id": "bot",
+        "message_info": {"user_info": {"user_id": "bot" if self_sent else "friend"}},
+        "raw_message": [{"type": "emoji", "data": "[表情包]"}],
+    }
+
+
+@pytest.mark.parametrize("source", ["回复后表情包", "表情包跟风"])
+def test_recent_bot_sticker_skips_both_send_paths_without_cooldown(plugin, source):
+    plugin.ctx.message = SimpleNamespace(get_by_time_in_chat=AsyncMock(return_value=[sticker(self_sent=True)]))
+    plugin.ctx.send = SimpleNamespace(emoji=AsyncMock(return_value=True))
+    plugin._fetch_emoji_base64 = AsyncMock(return_value=("image", ""))
+    plugin.config.emoji_after_reply.probability = 1
+    plugin.config.emoji_follow.probability = 1
+    plugin.config.emoji_follow.mode = "random"
+
+    if source == "回复后表情包":
+        plugin._reply_rounds["chat"] = {"id": 1, "started": time.monotonic()}
+        asyncio.run(plugin._consume_reply_round("chat", 1))
+    else:
+        asyncio.run(plugin._decide_follow_emoji("chat", []))
+
+    plugin.ctx.message.get_by_time_in_chat.assert_awaited_once()
+    assert plugin.ctx.message.get_by_time_in_chat.call_args.kwargs["limit"] == 5
+    plugin.ctx.send.emoji.assert_not_awaited()
+    assert "chat" not in plugin._chat_emoji_cooldown_start
+
+
+@pytest.mark.parametrize("recent, limit, should_send", [
+    ([sticker(self_sent=False)], 5, True),
+    ([sticker(self_sent=True), *[outbound("聊天")] * 5], 5, True),
+    ([sticker(self_sent=True), *[outbound("聊天")] * 4], 5, False),
+    ([sticker(self_sent=True)], 0, True),
+    ({"success": False, "error": "读取失败"}, 5, False),
+])
+def test_sticker_history_window_and_failed_reads(plugin, recent, limit, should_send):
+    plugin.config.emoji_cooldown.recent_message_limit = limit
+    plugin.ctx.message = SimpleNamespace(get_by_time_in_chat=AsyncMock(return_value=recent))
+    plugin.ctx.send = SimpleNamespace(emoji=AsyncMock(return_value=True))
+    asyncio.run(plugin._send_emoji("chat", "image", source="test"))
+    assert bool(plugin.ctx.message.get_by_time_in_chat.await_count) is bool(limit)
+    assert bool(plugin.ctx.send.emoji.await_count) is should_send
+
+
+def test_sticker_follow_always_ignores_self_after_config_migration(plugin):
+    raw = {"emoji_follow": {"ignore_self_messages": False, "enabled": True}}
+    assert implementation.migrate_legacy_config(raw)["emoji_follow"] == {"enabled": True}
+    assert "ignore_self_messages" not in plugin.config.emoji_follow.model_dump()
+    plugin._emoji_streaks["chat"] = {"count": 1, "last": time.monotonic()}
+    asyncio.run(plugin.handle_inbound_emoji_observer(message=sticker(self_sent=True)))
+    assert plugin._emoji_streaks["chat"]["count"] == 1
+
+
+@pytest.mark.parametrize(("args", "intent"), [
+    ({"attach_emoji": {"emotion": "轻松自嘲"}, "expression_intent": {"tone": "温柔"}}, "轻松自嘲"),
+    ({"attach_emoji": "开心"}, "开心"),
+    ({"attach_emoji": {"msg_id": "sticker-id"}, "expression_intent": {"tone": "委婉"}}, "委婉"),
+    ({"reply_reference": "转述刚才的问题。回复语气：无奈吐槽。"}, "无奈吐槽"),
+    ({"chat_anlyze": "对方说自己很开心。语气：开心。"}, ""),
+    ({"attach_emoji": {"content": "一只猫"}, "reply_supplement": {"attach_emoji": "开心"}}, ""),
+])
+def test_extract_sticker_intent_only_from_reply_instructions(args, intent):
+    assert emoji_selection.reply_emoji_intent(args) == intent
+
+
+def test_rank_stickers_considers_every_reference_and_distinguishes_opposite_emotions():
+    candidates = [
+        ("recent", "惊讶", ""),
+        ("happy", "一只喜悦的猫", ""),
+        ("sad", "一只伤心的猫", ""),
+    ]
+    assert emoji_selection.rank_emojis(["开心", "高兴", "惊讶"], candidates)[0][0] == "happy"
+    assert emoji_selection.rank_emojis(["开心的猫"], candidates) == [("happy", "一只喜悦的猫")]
+    assert emoji_selection.rank_emojis(["昏昏欲睡"], candidates) == []
+
+
+def test_reply_emoji_ranks_current_reply_then_uses_legacy_lookup_only_without_intent(plugin):
+    async def scenario():
+        plugin.config.emoji_after_reply.probability = 1
+        plugin.config.emoji_after_reply.emotion = "configured emotion"
+        plugin._fetch_ranked_emoji = AsyncMock(return_value=("ranked", "喜悦"))
+        plugin._fetch_emoji_base64 = AsyncMock(return_value=("legacy", "legacy emotion"))
+        plugin._send_emoji = AsyncMock()
+        await plugin.handle_reply_round_marker(session_id="chat", reply_tool_args={"attach_emoji": "难过"})
+        previous = plugin._reply_rounds["chat"]["id"]
+        await plugin.handle_reply_round_marker(
+            session_id="chat", reply_tool_args={"expression_intent": {"tone": "开心"}},
+        )
+        await plugin._consume_reply_round("chat", previous)
+        await plugin._consume_reply_round("chat", plugin._reply_rounds["chat"]["id"])
+        plugin._fetch_ranked_emoji.assert_awaited_once_with(["开心"])
+        plugin._send_emoji.assert_awaited_once_with("chat", "ranked", source="回复后表情包", description="喜悦")
+        plugin._fetch_emoji_base64.assert_not_awaited()
+
+        plugin._fetch_ranked_emoji.return_value = None
+        await plugin.handle_reply_round_marker(session_id="chat", reply_tool_args={"attach_emoji": "惊讶"})
+        await plugin._consume_reply_round("chat", plugin._reply_rounds["chat"]["id"])
+        plugin._fetch_emoji_base64.assert_not_awaited()
+        assert plugin._send_emoji.await_count == 1
+
+        await plugin.handle_reply_round_marker(session_id="chat", reply_tool_args={"chat_anlyze": "刚才在聊惊讶"})
+        await plugin._consume_reply_round("chat", plugin._reply_rounds["chat"]["id"])
+        plugin._fetch_emoji_base64.assert_awaited_once_with("configured emotion")
+
+    asyncio.run(scenario())
+
+
+def test_follow_scores_recent_streak_against_adopted_stickers(plugin):
+    async def scenario():
+        plugin.config.emoji_follow.threshold = 3
+        plugin.config.emoji_follow.probability = 1
+        happy, surprise = "a" * 64, "b" * 64
+        plugin.ctx.db = SimpleNamespace(query=AsyncMock(return_value=[
+            {"image_hash": surprise, "description": "惊讶"},
+            {"image_hash": happy, "description": "一只喜悦的猫"},
+        ]))
+        plugin._load_emoji_bytes_by_hash = AsyncMock(return_value="matched-image")
+        plugin._send_emoji = AsyncMock()
+        tasks = []
+        plugin._track_task = tasks.append
+
+        def received(desc, *, self_sent=False):
+            message = sticker(self_sent=self_sent)
+            message["raw_message"][0]["data"] = f"[表情包: {desc}]"
+            message["message_id"] = desc
+            return message
+
+        await plugin.handle_inbound_emoji_observer(message=received("开心"))
+        await plugin.handle_inbound_emoji_observer(message=received("高兴"))
+        await plugin.handle_inbound_emoji_observer(message=received("惊讶", self_sent=True))
+        await plugin.handle_inbound_emoji_observer(message=received("惊讶"))
+        assert len(tasks) == 1
+        await tasks[0]
+        plugin.ctx.db.query.assert_awaited_once_with(
+            "Images", query_type="get",
+            filters={"image_type": "emoji", "is_registered": True, "is_banned": False, "no_file_flag": False},
+            order_by=["id"],
+        )
+        plugin._load_emoji_bytes_by_hash.assert_awaited_once_with(happy)
+        plugin._send_emoji.assert_awaited_once_with("chat", "matched-image", source="表情包跟风",
+                                                   description="一只喜悦的猫")
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_sticker_checks_share_one_send_attempt_per_chat(plugin):
+    async def scenario():
+        started = asyncio.Event()
+        finish_read = asyncio.Event()
+
+        async def read(**kwargs):
+            started.set()
+            await finish_read.wait()
+            return []
+
+        plugin.ctx.message = SimpleNamespace(get_by_time_in_chat=AsyncMock(side_effect=read))
+        plugin.ctx.send = SimpleNamespace(emoji=AsyncMock(return_value=True))
+        pending = asyncio.create_task(plugin._send_emoji("chat", "first", source="回复后表情包"))
+        await started.wait()
+        await plugin._send_emoji("chat", "second", source="表情包跟风")
+        finish_read.set()
+        await pending
+        plugin.ctx.send.emoji.assert_awaited_once_with(
+            "first", "chat", sync_to_maisaka_history=True, maisaka_source_kind="guided_reply",
+        )
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("response", [TimeoutError("late cap.call"), False])

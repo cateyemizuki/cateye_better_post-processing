@@ -93,6 +93,7 @@ _MODULE_GROUPS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("03", "文本与兜底", ("text_rules", "empty_reply_fallback")),
     ("04", "守卫", ("self_reply_guard", "duplicate_reply_guard")),
     ("05", "跨聊", ("cross_chat_recall",)),
+    ("06", "Planner", ("planner_wait",)),
 )
 
 # ``/bpp fallback`` 的 ``{user_name}`` 占位值清理：它来自被引用消息的发送者昵称/群名片
@@ -246,7 +247,48 @@ class StatusCommandMixin:
                 else:
                     detail = switch_detail or "不受宿主开关约束"
             rows.append({"key": key, "label": label, "state": state, "detail": detail})
+        rows.extend(self._planner_behavior_status_rows())
         return rows
+
+    def _planner_behavior_status_rows(self) -> List[Dict[str, str]]:
+        key = "planner_wait"
+        config = self.config.planner_wait
+        auto_supported = self._planner_host_version.startswith("1.4.")
+        auto_on = self._plugin_enabled() and config.auto_reply_wait_enabled
+        auto = {
+            "key": key,
+            "label": "planner行为调控 · 回复后自动等待",
+            "state": _STATE_SILENT if not auto_supported else _STATE_AVAILABLE if auto_on else _STATE_DISABLED,
+            "detail": (
+                "需要 MaiBot 1.4.x" if not auto_supported else
+                f"基础 {config.auto_reply_wait_seconds} 秒／{config.auto_reply_wait_probability:.0%}，"
+                f"单次最多 {config.auto_reply_wait_max_seconds} 秒" if auto_on else "自动追加已关闭"
+            ),
+        }
+        blocked = self._planner_host_block_reason()
+        if blocked:
+            return [auto, {"key": key, "label": "planner行为调控 · 定时 wait 与 stop", "state": _STATE_SILENT,
+                     "detail": f"{blocked}；定时等待限制和插件版 stop 均不生效"}]
+
+        wait_blocked = self._planner_wait_block_reason()
+        wait_on = self._plugin_enabled() and config.enabled
+        stop_blocked = self._planner_stop_block_reason()
+        if stop_blocked:
+            stop_state, stop_detail = _STATE_SILENT, f"{stop_blocked}；不注册插件版 stop"
+        elif self._planner_stop_requested() != self._planner_stop_active:
+            stop_state, stop_detail = _STATE_ERROR, "工具状态未同步到宿主，详见日志"
+        elif self._planner_stop_active:
+            stop_state, stop_detail = _STATE_AVAILABLE, "无需 tool_search，静默结束本轮"
+        else:
+            stop_state, stop_detail = _STATE_DISABLED, "不向 Planner 提供 stop"
+
+        return [
+            auto,
+            {"key": key, "label": "planner行为调控 · 定时等待",
+             "state": _STATE_SILENT if wait_blocked else _STATE_AVAILABLE if wait_on else _STATE_DISABLED,
+             "detail": wait_blocked or (f"连续等待上限 {config.max_consecutive_waits} 次" if wait_on else "等待限制已关闭")},
+            {"key": key, "label": "planner行为调控 · stop", "state": stop_state, "detail": stop_detail},
+        ]
 
     def _post_process_status_rows(self, status: Any) -> List[Dict[str, str]]:
         """后处理接管拆成的两条状态行：**分段接管** / **错别字接管**。

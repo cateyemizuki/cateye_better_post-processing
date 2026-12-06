@@ -1,0 +1,87 @@
+{
+  "schema_version": 2,
+  "required_capabilities": ["custom_pages", "structured_arguments"],
+  "pages": [
+    {
+      "id": "emoji-meanings",
+      "title": "表情包含义库",
+      "description": "查看与维护插件收录的表情包含义：按收录时间/使用次数/最后使用时间排序，修改含义、禁用、批量重生成，并自定义生成提示词。",
+      "icon": "database",
+      "mode": "custom",
+      "entry": "webui/emoji_meanings.html",
+      "layout": "document",
+      "queries": {
+        "list": {
+          "api": "emoji_meanings.list",
+          "version": "1",
+          "parameters": {
+            "sort_by": { "type": "string", "choices": ["created_at", "use_count", "last_used_at"] },
+            "order": { "type": "string", "choices": ["desc", "asc"] },
+            "page": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+            "page_size": { "type": "integer", "minimum": 1, "maximum": 100 },
+            "status": { "type": "string", "choices": ["all", "normal", "banned"] },
+            "keyword": { "type": "string", "max_length": 200 }
+          }
+        },
+        "image": {
+          "api": "emoji_meanings.image",
+          "version": "1",
+          "parameters": {
+            "image_hash": { "type": "string", "required": true, "max_length": 300 }
+          }
+        },
+        "prompt": {
+          "api": "emoji_meanings.prompt",
+          "version": "1"
+        }
+      },
+      "actions": {
+        "update_meaning": {
+          "api": "emoji_meanings.update_meaning",
+          "version": "1",
+          "parameters": {
+            "image_hash": { "type": "string", "required": true, "max_length": 300 },
+            "meaning": { "type": "string", "required": true, "max_length": 1000 }
+          }
+        },
+        "ban": {
+          "api": "emoji_meanings.set_ban",
+          "version": "1",
+          "confirmation": "禁用后插件不再为该表情包提供含义，也不会再为它生成含义；记录保留不删除。确认禁用？",
+          "parameters": {
+            "image_hash": { "type": "string", "required": true, "max_length": 300 },
+            "banned": { "type": "boolean", "required": true }
+          }
+        },
+        "unban": {
+          "api": "emoji_meanings.set_ban",
+          "version": "1",
+          "parameters": {
+            "image_hash": { "type": "string", "required": true, "max_length": 300 },
+            "banned": { "type": "boolean", "required": true }
+          }
+        },
+        "regenerate": {
+          "api": "emoji_meanings.regenerate",
+          "version": "1",
+          "confirmation": "将调用视觉模型重新生成所选表情包的含义（消耗 token），已禁用的会自动跳过。确认继续？",
+          "parameters": {
+            "image_hashes": {
+              "type": "array",
+              "required": true,
+              "max_items": 200,
+              "items": { "type": "string", "max_length": 300 }
+            }
+          }
+        },
+        "set_prompt": {
+          "api": "emoji_meanings.set_prompt",
+          "version": "1",
+          "parameters": {
+            "prompt": { "type": "string", "max_length": 4000 }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -116,10 +116,9 @@
    同一轮回复只抽取一次（首段生效），后续分段保持原样——与宿主分段语义一致
    （分段循环里仅首段携带对目标消息的引用意图，错别字更正段由宿主原生引用）。
 3. 回复后表情包（``[emoji_after_reply]``）：以 ``maisaka.reply.before_post_process``
-   （observe）标记"planner 激活了一轮回复"，再通过 ``send_service.after_send``
-   （observe）观察本轮全部出站消息；若整轮回复没有携带表情包组件，则按概率
-   抽取指定情绪（``emotion`` 非空）或随机表情包，用 ``send.emoji`` 补发
-   （发送前检查聊天流表情冷却，见 ``[emoji_cooldown]``）。
+   登记本次实际 reply 的选图意图，再通过 ``send_service.after_send`` 观察本轮出站。
+   整轮无表情包且命中补发概率时，从「据为己用」按本轮情绪或语气选最高分的一张。
+   本轮没有选图意图时沿用配置的情绪标签，标签留空时随机。发送前仍检查表情包冷却。
 
    planner 是否**打算自己发表情**是提前可知的：宿主工具调用按模型输出顺序串行
    执行，而 ``send_emoji`` 内部要跑视觉子代理选图（数秒到数十秒），常常晚于
@@ -142,13 +141,11 @@
    ``send_service.before_send`` 中止），直接丢弃该轮，避免之后**任何来源**的出站
    消息（其它插件的命令响应、主动问候、转发插件）"继承"这一轮并触发补发。
 4. 表情包跟风（``[emoji_follow]``）：通过 ``chat.receive.after_process``（observe）
-   统计群聊里连续入站表情包条数，达到 ``threshold`` 后按配置模式跟发一张：
-   ``same``（与最后一个表情包相同情绪）/ ``specified``（配置的指定情绪）/
-   ``random``（纯随机）（同样受聊天流表情冷却约束）。宿主没有 self 过滤
+   统计群聊里连续入站表情包条数，达到 ``threshold`` 后用连击内最近同等数量的表情
+   综合评分（同样受聊天流表情冷却约束）。宿主没有 self 过滤
    （``ignore_self_message`` 是适配器侧行为），而 NapCat/SnowLuma 出站表情是按
-   ``image/sub_type=1`` 下发的、入站又会被判为 emoji 组件——因此本功能默认
-   按 ``additional_config`` 里的 ``self_id`` 剔除 bot 自身消息与插件自注入的
-   合成记录（``ignore_self_messages``），连击保鲜时长可配
+   ``image/sub_type=1`` 下发的、入站又会被判为 emoji 组件——因此本功能始终
+   排除 bot 自身消息与插件自注入的合成记录，连击保鲜时长可配
    （``streak_window_seconds``）。
 5. 出站文本规则（``[text_rules]``）：在 ``send_service.before_send`` 里对 bot
    发出的纯文本组件应用 ``r:词/替换词``（词替换，``r:词`` = 过滤该词）/
@@ -227,7 +224,8 @@ from .emoji_meanings import (
 )
 from .modules.emoji_recognition import EmojiRecognitionMixin
 from .modules.emoji_stream import EmojiStreamMixin
-from .helpers import annotate_outbound, outbound_metadata
+from .modules.emoji_meaning_webui import EmojiMeaningWebUIMixin
+from .helpers import annotate_outbound, extract_message_fields, outbound_metadata
 from .text_rules import ParsedRules, evaluate_rules, match_cover, parse_rules, replace_text_parts
 from .planner_notice import build_rule_block_notice, insert_planner_tail_notice
 from .modules.post_process_takeover import (
@@ -238,10 +236,12 @@ from .modules.post_process_takeover import (
     PostProcessTakeoverMixin,
 )
 from .modules.empty_reply_fallback import EmptyReplyFallbackMixin
+from .modules.emoji_selection import rank_emojis, reply_emoji_intent
 from .modules.quote_takeover import QuoteTakeoverMixin
 from .modules.status_command import StatusCommandMixin
 from .modules.reply_cleanup import ReplyCleanupMixin
 from .modules.at_cooldown import AtCooldownMixin
+from .modules.planner_wait import PlannerWaitMixin, PlannerWaitSectionConfig
 # 阶段 3 合并（1.2.0，迁自两个旧插件；旧插件目录原样保留）
 from .modules.self_reply_guard import SelfReplyGuardMixin
 from .modules.cross_chat_recall import CrossChatRecallMixin
@@ -255,7 +255,7 @@ from .modules.requirements import (
 # 内置总结提示词（跨聊私聊回忆）：配置默认值直接暴露**全文**，清空则回退到它（见 summarizer）。
 from .summarizer import DEFAULT_SUMMARY_PROMPT
 
-SUPPORTED_CONFIG_VERSION = "2.5.2"
+SUPPORTED_CONFIG_VERSION = "2.6.0"
 
 # 项目根目录（插件位于 <root>/plugins/<plugin_dir>/，用于定位宿主 depends-data 里的字频表）
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -648,6 +648,7 @@ _MIGRATABLE_LEGACY_NESTED_PATHS: Dict[str, Tuple[str, str]] = {
 _MIGRATABLE_LEGACY_NESTED_PATHS["cross_chat_recall.plugin.enabled"] = ("cross_chat_recall", "enabled")
 # 彻底删除、迁移时直接丢弃的旧字段（避免它们触发"未知键"警告）。
 _LEGACY_REMOVED_FIELDS: Tuple[Tuple[str, str], ...] = (
+    ("emoji_follow", "ignore_self_messages"),
     ("post_process", "multi_message"),
     ("post_process", "typing"),
     ("post_process", "correction_gate_probability"),
@@ -767,7 +768,7 @@ class QuoteReplySectionConfig(PluginConfigBase):
 
     __ui_label__ = "引用回复"
     __ui_icon__ = "format_quote"
-    __ui_order__ = 1
+    __ui_order__ = 2
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Quote reply",
@@ -898,7 +899,7 @@ class QuoteReplyWeightsSectionConfig(PluginConfigBase):
 
     __ui_label__ = "引用回复 · 权重"
     __ui_icon__ = "balance"
-    __ui_order__ = 2
+    __ui_order__ = 3
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Quote reply weights",
@@ -976,7 +977,7 @@ class QuoteReplyPrivateSectionConfig(PluginConfigBase):
 
     __ui_label__ = "引用回复（私聊）"
     __ui_icon__ = "person"
-    __ui_order__ = 3
+    __ui_order__ = 4
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Quote reply (private)",
@@ -1077,7 +1078,7 @@ class QuoteReplyPrivateWeightsSectionConfig(PluginConfigBase):
 
     __ui_label__ = "引用回复 · 权重（私聊）"
     __ui_icon__ = "balance"
-    __ui_order__ = 4
+    __ui_order__ = 5
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Quote reply weights (private)",
@@ -1125,7 +1126,7 @@ class ChineseTypoSectionConfig(PluginConfigBase):
 
     __ui_label__ = "错别字"
     __ui_icon__ = "spellcheck"
-    __ui_order__ = 5
+    __ui_order__ = 6
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Chinese typo",
@@ -1262,7 +1263,7 @@ class ChineseTypoWeightsSectionConfig(PluginConfigBase):
 
     __ui_label__ = "错别字 · 纠正方式权重"
     __ui_icon__ = "balance"
-    __ui_order__ = 6
+    __ui_order__ = 7
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Correction mode weights",
@@ -1353,7 +1354,7 @@ class ResponseSplitterSectionConfig(PluginConfigBase):
 
     __ui_label__ = "分段"
     __ui_icon__ = "content_cut"
-    __ui_order__ = 7
+    __ui_order__ = 8
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Segmentation",
@@ -1523,7 +1524,7 @@ class EmptyReplyFallbackSectionConfig(PluginConfigBase):
 
     __ui_label__ = "回复兜底"
     __ui_icon__ = "reply"
-    __ui_order__ = 8
+    __ui_order__ = 9
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Reply Fallback",
@@ -1605,7 +1606,7 @@ class EmojiAfterReplySectionConfig(PluginConfigBase):
 
     __ui_label__ = "回复后表情包"
     __ui_icon__ = "mood"
-    __ui_order__ = 10
+    __ui_order__ = 11
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Emoji After Reply",
@@ -1635,11 +1636,11 @@ class EmojiAfterReplySectionConfig(PluginConfigBase):
     )
     emotion: str = Field(
         default="",
-        description="抽取表情包使用的情绪标签（留空则随机抽取一张）",
+        description="Planner 未提供情绪或语气要求时使用的回退标签，留空则随机抽取一张。",
         json_schema_extra={
-            "label": "指定情绪标签",
-            "x-toml-comment": "补发时优先挑这个情绪标签的表情包；留空表示随机。",
-            **_ui_i18n("Emotion tag", "Emoji description tag to fetch; empty means random."),
+            "label": "回退情绪标签",
+            "x-toml-comment": "Planner 未提供情绪时使用此标签，留空则随机。",
+            **_ui_i18n("Fallback emotion tag", "Used when the Planner did not give a tone. Empty means random."),
         },
     )
     quiet_seconds: float = Field(
@@ -1730,7 +1731,7 @@ class EmojiFollowSectionConfig(PluginConfigBase):
 
     __ui_label__ = "表情包跟风"
     __ui_icon__ = "emoji_emotions"
-    __ui_order__ = 11
+    __ui_order__ = 12
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Emoji Follow",
@@ -1749,23 +1750,23 @@ class EmojiFollowSectionConfig(PluginConfigBase):
     )
     mode: Literal["same", "specified", "random"] = Field(
         default="same",
-        description="跟发方式：same=与最后一个表情包相同情绪，specified=使用下方指定情绪，random=纯随机",
+        description="跟风按最近一组表情评分。specified 加入指定情绪，random 在没有可评分参考时允许随机回退。",
         json_schema_extra={
             "label": "跟发方式",
-            "x-toml-comment": "跟发方式：same 同款 / specified 指定情绪 / random 随机。",
+            "x-toml-comment": "same 按近期表情评分，specified 额外参考指定情绪，random 允许无参考时随机回退。",
             **_ui_i18n(
                 "Follow mode",
-                "same = same emotion as the last sticker; specified = use the emotion below; random = purely random.",
+                "Score recent stickers. Specified also weighs the emotion below; random can fall back without references.",
             ),
         },
     )
     threshold: int = Field(
         default=2,
         ge=1,
-        description="群友连续发送多少条表情包后触发跟发（中间出现任何非表情包消息即重新计数）",
+        description="连续触发条数，同时也是参与综合评分的最近表情包张数。非表情包消息会重新计数。",
         json_schema_extra={
             "label": "触发条数",
-            "x-toml-comment": "连续多少条表情包后触发。",
+            "x-toml-comment": "连续多少条表情包后触发，同时取最近这么多张参与评分。",
             **_ui_i18n(
                 "Threshold",
                 "Follow once group members send this many stickers in a row; any non-sticker message resets the count.",
@@ -1785,26 +1786,11 @@ class EmojiFollowSectionConfig(PluginConfigBase):
     )
     emotion: str = Field(
         default="",
-        description="mode=specified 时抽取表情包使用的情绪标签",
+        description="mode=specified 时加入综合评分的指定情绪标签。",
         json_schema_extra={
             "label": "指定情绪标签",
             "x-toml-comment": "mode=specified 时用哪个情绪标签。",
             **_ui_i18n("Emotion tag", "Used when mode = specified."),
-        },
-    )
-    ignore_self_messages: bool = Field(
-        default=True,
-        description=(
-            "不计入 bot 自身账号发出的消息（及插件自注入的合成记录）：宿主没有 self 过滤，"
-            "适配器关闭“忽略自身消息”时 bot 自己的表情会回环成入站表情并被当成群友连击"
-        ),
-        json_schema_extra={
-            "label": "忽略自身消息",
-            "x-toml-comment": "统计连击时不数 bot 自己的表情包。",
-            **_ui_i18n(
-                "Ignore self messages",
-                "Do not count messages sent by the bot's own account (or plugin-injected records). The host has no self filter, so a disabled adapter filter would let the bot follow its own stickers.",
-            ),
         },
     )
     streak_window_seconds: float = Field(
@@ -1825,15 +1811,15 @@ class EmojiFollowSectionConfig(PluginConfigBase):
 # 任意来源（planner 的 send_emoji 工具、其它插件、本插件自身）的表情包消息入库后，该聊天流
 # 进入冷却；冷却期内本插件不会主动发送表情包（回复后表情包与表情包跟风共用同一冷却）。
 class EmojiCooldownSectionConfig(PluginConfigBase):
-    """同一聊天流里本插件发表情包的最小间隔。"""
+    """回复补发和跟风共用的表情包限制。"""
 
-    __ui_label__ = "表情包冷却"
+    __ui_label__ = "全局表情包"
     __ui_icon__ = "timer"
-    __ui_order__ = 12
+    __ui_order__ = 13
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
-            "title": "Emoji Cooldown",
-            "description": "Per-chat cooldown after any emoji is stored.",
+            "title": "Global Sticker Settings",
+            "description": "Shared sticker checks and per-chat cooldown.",
         },
     }
 
@@ -1865,6 +1851,16 @@ class EmojiCooldownSectionConfig(PluginConfigBase):
             ),
         },
     )
+    recent_message_limit: int = Field(
+        default=5,
+        ge=0,
+        description="补发或跟风前检查当前聊天最近几条消息，有 bot 发过表情包就跳过，不刷新冷却。0 = 不检查。",
+        json_schema_extra={
+            "label": "防重复检查条数",
+            "x-toml-comment": "补发和跟风发送前检查最近几条聊天消息，0 = 不检查。",
+            **_ui_i18n("Recent messages to check", "Skip if the bot sent a sticker in the last N chat messages; 0 disables the check."),
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1892,7 +1888,7 @@ class SelfReplyGuardSectionConfig(PluginConfigBase):
 
     __ui_label__ = "自回复拦截"
     __ui_icon__ = "user-x"
-    __ui_order__ = 15
+    __ui_order__ = 16
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Self-reply guard",
@@ -2048,7 +2044,7 @@ class DuplicateReplyGuardSectionConfig(PluginConfigBase):
 
     __ui_label__ = "重复回复拦截"
     __ui_icon__ = "copy-slash"
-    __ui_order__ = 16
+    __ui_order__ = 17
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Duplicate-reply guard",
@@ -2138,7 +2134,7 @@ class InterceptLogSectionConfig(PluginConfigBase):
 
     __ui_label__ = "拦截日志"
     __ui_icon__ = "file-text"
-    __ui_order__ = 17
+    __ui_order__ = 18
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Intercept log",
@@ -2225,7 +2221,7 @@ class CrossChatRecallSectionConfig(PluginConfigBase):
 
     __ui_label__ = "跨聊私聊回忆"
     __ui_icon__ = "message-circle"
-    __ui_order__ = 14
+    __ui_order__ = 15
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Cross-chat private recall",
@@ -2466,7 +2462,7 @@ class TextRulesSectionConfig(PluginConfigBase):
 
     __ui_label__ = "文本替换规则"
     __ui_icon__ = "find_replace"
-    __ui_order__ = 13
+    __ui_order__ = 14
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Text Rules",
@@ -2522,7 +2518,7 @@ class EmojiMeaningSectionConfig(PluginConfigBase):
 
     __ui_label__ = "表情包含义库"
     __ui_icon__ = "image_search"
-    __ui_order__ = 9
+    __ui_order__ = 10
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "Emoji Meaning Library",
@@ -2665,7 +2661,7 @@ class AtCooldownSectionConfig(PluginConfigBase):
 
     __ui_label__ = "@ 冷却"
     __ui_icon__ = "at-sign"
-    __ui_order__ = 18
+    __ui_order__ = 19
     __ui_i18n__: ClassVar[Dict[str, Dict[str, str]]] = {
         "en": {
             "title": "@ cooldown",
@@ -2711,13 +2707,14 @@ class BetterPostProcessingConfig(PluginConfigBase):
     **节顺序 = config.toml 里的顺序**（``model_dump`` 按字段定义顺序导出），按**功能板块**排：
 
     1. ``[plugin]`` 插件自身开关与配置版本；
-    2. ``[quote_reply]`` 引用回复 → ``[quote_reply_weights]`` 它的权重 →
+    2. ``[planner_wait]`` Planner 行为调控；
+    3. ``[quote_reply]`` 引用回复 → ``[quote_reply_weights]`` 它的权重 →
        ``[quote_reply_private]`` 引用回复（私聊）→ ``[quote_reply_private_weights]`` 它的权重；
-    3. ``[chinese_typo]`` 错别字 → ``[chinese_typo_weights]`` 它的纠正方式权重；
-    4. ``[response_splitter]`` 分段（分割参数 + 打字速度 + 接管机制）→
+    4. ``[chinese_typo]`` 错别字 → ``[chinese_typo_weights]`` 它的纠正方式权重；
+    5. ``[response_splitter]`` 分段（分割参数 + 打字速度 + 接管机制）→
        ``[empty_reply_fallback]`` 回复兜底（空回复补发 + 兜底文本）；
-    5. ``[emoji_meaning]`` 表情包含义库（排在"分段"与"回复后表情包"之间）；
-    6. 其它功能节（回复后表情包 / 表情包跟风 / 表情包冷却 / 文本替换规则）。
+    6. ``[emoji_meaning]`` 表情包含义库（排在"分段"与"回复后表情包"之间）；
+    7. 其它功能节（回复后表情包 / 表情包跟风 / 表情包冷却 / 文本替换规则）。
 
     不区分"宿主提供的"还是"插件提供的"：同一个功能的开关都放同一个板块，宿主本来就有的参数
     直接用宿主的字段名与说明；**权重类参数一律另开一个权重板块、紧跟在它的功能板块之后**。
@@ -2730,6 +2727,7 @@ class BetterPostProcessingConfig(PluginConfigBase):
     """
 
     plugin: PluginSectionConfig = Field(default_factory=PluginSectionConfig)
+    planner_wait: PlannerWaitSectionConfig = Field(default_factory=PlannerWaitSectionConfig)
     # ---- 引用回复（功能 → 权重）----
     quote_reply: QuoteReplySectionConfig = Field(default_factory=QuoteReplySectionConfig)
     quote_reply_weights: QuoteReplyWeightsSectionConfig = Field(
@@ -2773,6 +2771,7 @@ class BetterPostProcessingConfig(PluginConfigBase):
 class BetterPostProcessingPlugin(
     EmojiRecognitionMixin,
     EmojiStreamMixin,
+    EmojiMeaningWebUIMixin,
     StatusCommandMixin,
     QuoteTakeoverMixin,
     PostProcessTakeoverMixin,
@@ -2781,6 +2780,7 @@ class BetterPostProcessingPlugin(
     CrossChatRecallMixin,
     ReplyCleanupMixin,
     AtCooldownMixin,
+    PlannerWaitMixin,
     MaiBotPlugin,
 ):
     """回复后处理接管、回复方式抽取、表情包互动与出站文本规则增强插件。
@@ -2829,6 +2829,7 @@ class BetterPostProcessingPlugin(
         self._planner_main_pending: set[str] = set()
         # 聊天流表情冷却起点（仅入库的表情包记录）：session_id -> 单调时钟。
         self._chat_emoji_cooldown_start: Dict[str, float] = {}
+        self._emoji_sends_in_flight: set[str] = set()
         # 每聊天流 @ 冷却：session_id -> 最近一次 @ 的单调时钟；已做过上下文初始化的会话。
         self._at_cooldown_last: Dict[str, float] = {}
         self._at_cooldown_seeded: set[str] = set()
@@ -2854,9 +2855,11 @@ class BetterPostProcessingPlugin(
         self._meaning_inline_bytes: "OrderedDict[str, str]" = OrderedDict()
         # planner 按需补录的节流状态：session_id -> (单调时钟, 上次扫过的时间窗右端)。
         self._meaning_scan_state: Dict[str, Tuple[float, float]] = {}
-        # 本轮用过的含义（内存攒着，由工作循环批量回写 last_used_at）：
-        # 热路径只做集合 add，不写库；这样 TTL 淘汰不会误删活跃使用的记录。
-        self._meaning_used: set[str] = set()
+        # 本轮用过的含义（内存攒着，由工作循环批量回写 last_used_at 与 use_count）：
+        # 热路径只做计数累加，不写库；这样 TTL 淘汰不会误删活跃使用的记录。
+        self._meaning_used: Dict[str, int] = {}
+        # 已禁用的 hash（启动时从库载入，维护页切换时同步）：热路径免查库直接跳过。
+        self._meaning_banned: set[str] = set()
         # 上次淘汰过期含义的单调时钟（节流，避免每轮都扫库）。
         self._meaning_purge_at: float = 0.0
         # 宿主根目录缓存（按 hash 读图片文件用；找不到就是空列表）。
@@ -3026,6 +3029,7 @@ class BetterPostProcessingPlugin(
     # ------------------------------------------------------------------
 
     async def on_load(self) -> None:
+        self._load_planner_host_rules()
         self._rebuild_derived_state()
         await self._refresh_global_config()
         self._initialize_meaning_store()
@@ -3043,7 +3047,7 @@ class BetterPostProcessingPlugin(
             "插件已加载。引用回复开关=%s，插件接管=%s（群聊权重 %s / 私聊权重 %s；"
             "群聊接管=%s 只引用一次=%s，私聊接管=%s 只引用一次=%s）；"
             "回复后表情包=%s（p=%.2f，planner 表情工具=%s）；"
-            "表情包跟风=%s（mode=%s, threshold=%s, 忽略自身=%s）；文本规则：r=%d, c=%d, 过滤=%d, 忽略=%d；"
+            "表情包跟风=%s（mode=%s, threshold=%s）；文本规则：r=%d, c=%d, 过滤=%d, 忽略=%d；"
             "表情包含义库=%s（已收录 %d 条）；聊天流表情冷却=%.0f 秒",
             self._cfg.get("enable_reply_quote"),
             self._quote_takeover_active(),
@@ -3059,7 +3063,6 @@ class BetterPostProcessingPlugin(
             self.config.emoji_follow.enabled,
             self.config.emoji_follow.mode,
             self.config.emoji_follow.threshold,
-            self.config.emoji_follow.ignore_self_messages,
             len(self._parsed_rules.replaces),
             len(self._parsed_rules.covers),
             self._parsed_rules.filter_count,
@@ -3090,6 +3093,7 @@ class BetterPostProcessingPlugin(
                 self.ctx.logger.error("后处理接管不可用，本次回复将由框架自行处理：%s", exc)
 
     async def on_unload(self) -> None:
+        self._release_reply_waits()
         # 周期任务与**多段发送的补发任务**一起取消：补发任务不在 self._tasks 里，
         # 漏掉会出现"卸载/热重载后仍在向会话补发"或"补发半途而废"。
         follow_up_tasks = [
@@ -3113,6 +3117,7 @@ class BetterPostProcessingPlugin(
         if self._meaning_store is not None:
             self._meaning_store.close()
             self._meaning_store = None
+        self._meaning_banned = set()
         # 阶段 3 合并模块：关闭拦截独立日志写入器、取消跨聊私聊回忆的后台扫描并关库。
         self._self_reply_guard_stop()
         await self._cross_chat_recall_stop()
@@ -3120,6 +3125,7 @@ class BetterPostProcessingPlugin(
 
     async def on_config_update(self, scope: str, config_data: dict, version: str) -> None:
         if scope == CONFIG_RELOAD_SCOPE_SELF:
+            await self._sync_planner_stop()
             self._rebuild_derived_state()
             # 阶段 3 合并模块：拦截独立日志按新配置重建；跨聊私聊回忆在模块被打开时补齐运行时。
             self._self_reply_guard_on_config_update()
@@ -3997,6 +4003,7 @@ class BetterPostProcessingPlugin(
             "target_id": str(kwargs.get("reply_message_id") or "").strip(),
             # 本轮回复正文（后处理接管激活时为改写后的正文），仅作调试/审计用。
             "response": str(kwargs.get("response") or "")[:200],
+            "emoji_intent": reply_emoji_intent(kwargs.get("reply_tool_args")),
             # 本轮已观测到的出站消息 id：错别字更正段会引用上一段（bot 自己的消息），
             # 文本规则据此把更正段也认作本轮回复的一部分。
             "sent_ids": [],
@@ -4343,9 +4350,13 @@ class BetterPostProcessingPlugin(
         if random.random() >= cfg.probability:
             return
 
-        picked = await self._fetch_emoji_base64(cfg.emotion)
+        intent = reply_round.get("emoji_intent")
+        if intent:
+            picked = await self._fetch_ranked_emoji([intent])
+        else:
+            picked = await self._fetch_emoji_base64(cfg.emotion)
         if not picked:
-            self.ctx.logger.debug("未取到可用表情包（emotion=%r），跳过补发", cfg.emotion)
+            self.ctx.logger.debug("未取到符合本轮回复的可用表情包，跳过补发")
             return
         emoji_base64, emoji_description = picked
 
@@ -4360,7 +4371,7 @@ class BetterPostProcessingPlugin(
     @HookHandler(
         "chat.receive.after_process",
         name="inbound_emoji_observer",
-        description="observe：统计群聊连续入站表情包条数，达到阈值后按配置模式跟发表情包",
+        description="统计群聊连续入站表情包条数，达到阈值后综合评分跟发。",
         mode=HookMode.OBSERVE,
         order=HookOrder.NORMAL,
         error_policy=ErrorPolicy.SKIP,
@@ -4380,7 +4391,7 @@ class BetterPostProcessingPlugin(
         self._remember_chat_scope(message, inbound=True)
 
         # —— 先记录"消息 → 表情包引用"映射（**含 bot 自己的消息**，0.13.17 起）——
-        # 会话与消息引用缓存供补录扫描和表情包跟风复用，
+        # 会话与消息引用缓存供补录扫描与含义附加使用，
         # 拿到 hash 才能"按 hash"精确匹配。bot 自己的消息也必须记：
         #   * 不记 → 只能退化成"按描述"匹配（标签文本 = 宿主 description）；
         #   * 空标签（`[表情包]`，宿主 description 为空）时，两条路都断了 → 那条标签注入不了。
@@ -4388,7 +4399,7 @@ class BetterPostProcessingPlugin(
         now = time.monotonic()
         refs = extract_emoji_refs_from_message(message)
         if refs:
-            # 会话近期表情包缓存服务于按需补录与跟风，群聊/私聊都要记录（带 hash）。
+            # 会话近期表情包缓存服务于按需补录，群聊和私聊都要记录（带 hash）。
             self._remember_session_emoji_refs(session_id, now, refs)
             # 同时按 message_id 记一份：reply 路径被回复消息时可以直接命中，省一次取消息 RPC。
             self._remember_message_emoji_refs(message, session_id, now, refs)
@@ -4403,7 +4414,7 @@ class BetterPostProcessingPlugin(
         # 适配器关闭"忽略自身消息"时，bot 刚发的表情包会回环成入站表情组件（NapCat/SnowLuma
         # 出站表情按 image/sub_type=1 下发，入站会判为 emoji）。这类消息既不计入连击、
         # 也不打断连击，直接忽略 —— 但**上面的引用映射已经记过了**，聊天流附加照常可用。
-        if self.config.emoji_follow.ignore_self_messages and self._is_self_message(message):
+        if self._is_self_message(message):
             self.ctx.logger.debug("忽略自身/注入消息，不参与表情包跟风统计（会话 %s）", session_id)
             return
 
@@ -4421,8 +4432,6 @@ class BetterPostProcessingPlugin(
             self._emoji_streaks.pop(session_id, None)
             return
 
-        descs = [desc for _image_hash, desc in refs if desc]
-
         # —— 表情包跟风（仅群聊）——
         cfg = self.config.emoji_follow
         if not cfg.enabled or not self._is_group_message(message):
@@ -4431,18 +4440,17 @@ class BetterPostProcessingPlugin(
         streak_window = max(10.0, float(cfg.streak_window_seconds))
         streak = self._emoji_streaks.get(session_id)
         if streak is None or now - float(streak.get("last", 0.0)) > streak_window:
-            streak = {"count": 0, "last": 0.0, "last_desc": ""}
+            streak = {"count": 0, "last": 0.0, "refs": []}
         streak["count"] = int(streak.get("count", 0)) + 1
         streak["last"] = now
-        if descs:
-            streak["last_desc"] = descs[-1]
+        streak["refs"] = [*streak.get("refs", []), *refs][-cfg.threshold:]
         self._emoji_streaks[session_id] = streak
 
         if streak["count"] < cfg.threshold:
             return
         # 触发后立即重新计数；概率/冷却落空也需重新攒满 threshold 才会再次尝试。
         self._emoji_streaks.pop(session_id, None)
-        self._track_task(asyncio.create_task(self._decide_follow_emoji(session_id, str(streak.get("last_desc") or ""))))
+        self._track_task(asyncio.create_task(self._decide_follow_emoji(session_id, streak["refs"])))
 
     @staticmethod
     def _text_looks_like_emoji(message: Dict[str, Any]) -> bool:
@@ -4468,7 +4476,7 @@ class BetterPostProcessingPlugin(
         """判断入站消息是否来自 bot 自身账号，或为插件自注入的合成记录。
 
         宿主本身不做 self 过滤（``ignore_self_message`` 是适配器侧行为），因此这里按
-        ``additional_config`` 里的 ``self_id`` / ``platform_io_account_id`` 与发送者
+        消息的 ``account_id`` 或 ``additional_config`` 里的账号与发送者
         比对；带 ``*injected*`` 标记键的合成记录（如转发/补录插件注入）同样跳过。
         缺少可判定信息时返回 False（fail-open，保持原有统计行为）。
         """
@@ -4481,6 +4489,8 @@ class BetterPostProcessingPlugin(
         user_id = str(user_info.get("user_id") or "").strip()
         if not user_id:
             return False
+        if user_id == str(message.get("account_id") or "").strip():
+            return True
         additional_config = message_info.get("additional_config")
         if not isinstance(additional_config, dict):
             return False
@@ -4595,16 +4605,8 @@ class BetterPostProcessingPlugin(
             refs.append((image_hash, description))
         return refs
 
-    def _recent_emoji_descs(self, session_id: str) -> List[str]:
-        """读取会话近期表情包描述（新→旧，去重；供表情包跟风的"同情绪"复用）。"""
-        descs: List[str] = []
-        for _image_hash, description in self._recent_emoji_refs(session_id):
-            if description and description not in descs:
-                descs.append(description)
-        return descs
-
-    async def _decide_follow_emoji(self, session_id: str, last_desc: str) -> None:
-        """按配置模式跟发一张表情包。"""
+    async def _decide_follow_emoji(self, session_id: str, refs: List[Tuple[str, str]]) -> None:
+        """综合当次连击中最近一组入站表情，选择要发送的一张。"""
         try:
             cfg = self.config.emoji_follow
             now = time.monotonic()
@@ -4613,21 +4615,17 @@ class BetterPostProcessingPlugin(
             if random.random() >= cfg.probability:
                 return
 
-            emotion = ""
-            if cfg.mode == "same":
-                if not last_desc:
-                    self.ctx.logger.debug("最后一个表情包缺少描述，无法按相同情绪跟发，跳过")
-                    return
-                emotion = last_desc
-            elif cfg.mode == "specified":
-                emotion = cfg.emotion
-                if not emotion:
-                    self.ctx.logger.debug("mode=specified 但未配置情绪标签，跳过跟发")
-                    return
-
-            picked = await self._fetch_emoji_base64(emotion)
+            meanings = self._look_up_emoji_meanings(refs)
+            descriptions = [f"{desc} {meanings.get(image_hash or desc, '')}".strip() for image_hash, desc in refs]
+            preferred = cfg.emotion.strip() if cfg.mode == "specified" else ""
+            if any(descriptions) or preferred:
+                picked = await self._fetch_ranked_emoji(descriptions, preferred=preferred)
+            elif cfg.mode == "random":
+                picked = await self._fetch_emoji_base64("")
+            else:
+                return
             if not picked:
-                self.ctx.logger.debug("未取到可用表情包（emotion=%r），跳过跟发", emotion)
+                self.ctx.logger.debug("未取到符合本次连击的可用表情包，跳过跟发")
                 return
             emoji_base64, emoji_description = picked
 
@@ -4671,6 +4669,39 @@ class BetterPostProcessingPlugin(
     # 表情包获取与发送
     # ------------------------------------------------------------------
 
+    def _look_up_emoji_meanings(self, refs: List[Tuple[str, str]]) -> dict[str, str]:
+        if self._meaning_store is None or not refs:
+            return {}
+        return {image_hash or desc: meaning for image_hash, desc, meaning in self._meaning_store.resolve(refs)}
+
+    async def _fetch_ranked_emoji(
+        self, references: List[str], *, preferred: str = "",
+    ) -> Optional[Tuple[str, str]]:
+        """读取宿主「据为己用」表情的元数据，只加载得分最高且仍可读取的图片。"""
+        try:
+            rows = await self.ctx.db.query(
+                "Images", query_type="get",
+                filters={"image_type": "emoji", "is_registered": True, "is_banned": False, "no_file_flag": False},
+                order_by=["id"],
+            )
+        except Exception as exc:
+            self.ctx.logger.warning("无法读取据为己用的表情包：%s", exc)
+            return None
+        if not isinstance(rows, list):
+            return None
+        refs = [
+            (str(row.get("image_hash") or ""), str(row.get("description") or ""))
+            for row in rows if isinstance(row, dict)
+        ]
+        refs = [(image_hash, description) for image_hash, description in refs
+                if _IMAGE_HASH_PATTERN.fullmatch(image_hash)]
+        meanings = self._look_up_emoji_meanings(refs)
+        candidates = [(image_hash, desc, meanings.get(image_hash, "")) for image_hash, desc in refs]
+        for image_hash, description in rank_emojis(references, candidates, preferred=preferred):
+            if image_base64 := await self._load_emoji_bytes_by_hash(image_hash):
+                return image_base64, description
+        return None
+
     async def _fetch_emoji_base64(self, emotion: str) -> Optional[Tuple[str, str]]:
         """按情绪标签（留空则随机）抽取一张表情包，返回 ``(base64, 描述)``；取不到返回 ``None``。
 
@@ -4700,6 +4731,51 @@ class BetterPostProcessingPlugin(
             return None
 
     async def _send_emoji(
+        self, session_id: str, emoji_base64: str, *, source: str, description: str = ""
+    ) -> None:
+        if session_id in self._emoji_sends_in_flight or self._emoji_cooldown_active(session_id, time.monotonic()):
+            return
+        self._emoji_sends_in_flight.add(session_id)
+        try:
+            limit = self.config.emoji_cooldown.recent_message_limit
+            if limit > 0 and await self._recent_bot_emoji_blocks_send(session_id, limit):
+                return
+            if not self._plugin_enabled() or self._emoji_cooldown_active(session_id, time.monotonic()):
+                return
+            await self._deliver_emoji(session_id, emoji_base64, source=source, description=description)
+        finally:
+            self._emoji_sends_in_flight.discard(session_id)
+
+    async def _recent_bot_emoji_blocks_send(self, session_id: str, limit: int) -> bool:
+        last_emoji = self._chat_emoji_last.get(session_id)
+        try:
+            messages = await self.ctx.message.get_by_time_in_chat(
+                chat_id=session_id, start_time="0", end_time=str(time.time()), limit=limit, limit_mode="latest",
+            )
+        except Exception as exc:
+            self.ctx.logger.warning("无法检查近期表情包，跳过发送（会话 %s）：%s", session_id, exc)
+            return True
+        if isinstance(messages, dict):
+            messages = messages.get("messages") if messages.get("success") is not False else None
+        if not isinstance(messages, list):
+            self.ctx.logger.warning("未取得近期聊天记录，跳过发表情包（会话 %s）", session_id)
+            return True
+        if self._chat_emoji_last.get(session_id) != last_emoji or any(
+            isinstance(message, dict)
+            and not extract_message_fields(message)["is_synthetic"]
+            and self._is_self_message(message)
+            and (
+                message.get("is_emoji")
+                or any(isinstance(part, dict) and part.get("type") == "emoji"
+                       for part in message.get("raw_message") or [])
+            )
+            for message in messages[-limit:]
+        ):
+            self.ctx.logger.debug("近期上下文已有 bot 表情包，跳过发送（会话 %s）", session_id)
+            return True
+        return False
+
+    async def _deliver_emoji(
         self, session_id: str, emoji_base64: str, *, source: str, description: str = ""
     ) -> None:
         """用 ``send.emoji`` 能力发送表情包；失败仅记录日志。
@@ -4766,9 +4842,11 @@ class BetterPostProcessingPlugin(
             store = EmojiMeaningStore(Path(str(data_dir)) / "emoji_meanings.db")
             store.initialize()
             self._meaning_store = store
+            self._meaning_banned = store.banned_hashes()
             self._prepare_gif_upgrade(SUPPORTED_CONFIG_VERSION)
         except Exception as exc:
             self._meaning_store = None
+            self._meaning_banned = set()
             self.ctx.logger.warning("表情包含义库初始化失败，含义补录与注入不可用: %s", exc)
 
     @HookHandler(
@@ -5046,6 +5124,9 @@ class BetterPostProcessingPlugin(
         normalized_desc = str(description or "").strip()
         if not normalized_hash or len(normalized_desc) > MAX_DESCRIPTION_LENGTH:
             return False
+        if normalized_hash in self._meaning_banned:
+            # 用户禁用的表情包不再补录/重生成（force 也不复活）；记录保留在库里。
+            return False
         if not force and normalized_hash in self._meaning_abandoned:
             return False
         inflight = self._meaning_inflight.get(normalized_hash)
@@ -5076,17 +5157,17 @@ class BetterPostProcessingPlugin(
                 self.ctx.logger.warning("表情包含义生成工作循环异常: %s", exc)
 
     def _flush_meaning_usage(self) -> None:
-        """把内存里攒的"这次用到了哪些含义"批量回写 ``last_used_at``。
+        """把内存里攒的"这次用到了哪些含义、各用了几次"批量回写 ``last_used_at`` 与 ``use_count``。
 
-        热路径（每次请求改写标签）只往 ``self._meaning_used`` 里 add，**不写库**；
-        真正落库放在这里，一次 UPDATE 批量搞定。
+        热路径（每次请求改写标签）只往 ``self._meaning_used`` 里累加计数，**不写库**；
+        真正落库放在这里，一次批量 UPDATE 搞定。
         """
         if not self._meaning_used or self._meaning_store is None:
             return
-        used = list(self._meaning_used)
+        used = dict(self._meaning_used)
         self._meaning_used.clear()
         try:
-            self._meaning_store.touch_usage(used, time.time())
+            self._meaning_store.touch_usage(list(used), time.time(), counts=used)
         except Exception as exc:
             self.ctx.logger.debug("回写表情包含义使用时间失败: %s", exc)
 
@@ -5328,7 +5409,9 @@ class BetterPostProcessingPlugin(
     ) -> str:
         """调用视觉模型生成一条表情包的准确含义。"""
         cfg = self.config.emoji_meaning
-        prompt_text = cfg.generation_prompt.strip() or DEFAULT_GENERATION_PROMPT
+        # 提示词优先级：维护页覆盖 > 配置项 > 内置默认（维护页可清空覆盖回退）。
+        override = self._meaning_store.get_prompt_override() if self._meaning_store is not None else ""
+        prompt_text = override or cfg.generation_prompt.strip() or DEFAULT_GENERATION_PROMPT
         messages = build_generation_messages(prompt_text, image_base64, image_format, animated=animated)
         result = await self.ctx.llm.generate(messages, model=cfg.model_task, max_tokens=cfg.max_tokens)
         if not isinstance(result, dict):

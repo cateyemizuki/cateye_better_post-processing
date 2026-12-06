@@ -18,24 +18,25 @@
 | 顺序 | 板块 | 内容 |
 |---|---|---|
 | 1 | `[plugin]` | 插件开关、跨板块门控（丰富回复门控 / 过滤假 @ / 出站表情清洗）与配置版本 |
-| 2 | `[quote_reply]` | 引用回复：什么时候接管、目标过旧怎么处理、引用去重 |
-| 3 | `[quote_reply_weights]` | 引用回复的**权重** |
-| 4 | `[quote_reply_private]` | 引用回复（私聊） |
-| 5 | `[quote_reply_private_weights]` | 私聊引用回复的**权重** |
-| 6 | `[chinese_typo]` | 错别字：注入参数 + 纠正行为 |
-| 7 | `[chinese_typo_weights]` | 错字**纠正方式权重** |
-| 8 | `[response_splitter]` | 分段：分割参数 + 打字速度 + 接管机制 |
-| 9 | `[empty_reply_fallback]` | 回复兜底：replyer 一条正文都没生成时补发一条兜底消息（**默认关闭**）+ 兜底文本与自称 |
-| 10 | `[emoji_meaning]` | 表情包含义库（排在"分段"与"回复后表情包"之间） |
-| 11 | `[emoji_after_reply]` | 回复后表情包 |
-| 12 | `[emoji_follow]` | 表情包跟风 |
-| 13 | `[emoji_cooldown]` | 表情包冷却（1.3.0 起排在文本替换规则之前） |
-| 14 | `[text_rules]` | 文本替换规则 |
-| 15 | `[cross_chat_recall]` | 跨聊私聊回忆（1.2.0 合并；**默认关闭**；六节平铺，见该节说明） |
-| 16 | `[self_reply_guard]` | 自回复拦截（1.2.0 合并；**默认关闭**） |
-| 17 | `[duplicate_reply_guard]` | 重复回复拦截（1.2.0 合并；**默认关闭**） |
-| 18 | `[intercept_log]` | 拦截独立日志（1.2.0 合并；默认开启） |
-| 19 | `[at_cooldown]` | 每聊天流独立的 @ 冷却（1.4.0；默认开启、15 秒） |
+| 2 | `[planner_wait]` | planner行为调控：回复后等待、连续定时等待上限、直接调用的 `stop` |
+| 3 | `[quote_reply]` | 引用回复：什么时候接管、目标过旧怎么处理、引用去重 |
+| 4 | `[quote_reply_weights]` | 引用回复的**权重** |
+| 5 | `[quote_reply_private]` | 引用回复（私聊） |
+| 6 | `[quote_reply_private_weights]` | 私聊引用回复的**权重** |
+| 7 | `[chinese_typo]` | 错别字：注入参数 + 纠正行为 |
+| 8 | `[chinese_typo_weights]` | 错字**纠正方式权重** |
+| 9 | `[response_splitter]` | 分段：分割参数 + 打字速度 + 接管机制 |
+| 10 | `[empty_reply_fallback]` | 回复兜底：replyer 一条正文都没生成时补发一条兜底消息（**默认关闭**）+ 兜底文本与自称 |
+| 11 | `[emoji_meaning]` | 表情包含义库（排在"分段"与"回复后表情包"之间） |
+| 12 | `[emoji_after_reply]` | 回复后表情包 |
+| 13 | `[emoji_follow]` | 表情包跟风 |
+| 14 | `[emoji_cooldown]` | 全局表情包：冷却与发送前防重复检查 |
+| 15 | `[text_rules]` | 文本替换规则 |
+| 16 | `[cross_chat_recall]` | 跨聊私聊回忆（1.2.0 合并；**默认关闭**；六节平铺，见该节说明） |
+| 17 | `[self_reply_guard]` | 自回复拦截（1.2.0 合并；**默认关闭**） |
+| 18 | `[duplicate_reply_guard]` | 重复回复拦截（1.2.0 合并；**默认关闭**） |
+| 19 | `[intercept_log]` | 拦截独立日志（1.2.0 合并；默认开启） |
+| 20 | `[at_cooldown]` | 每聊天流独立的 @ 冷却（1.4.0；默认开启、15 秒） |
 
 ### 三条通用规则
 
@@ -589,10 +590,11 @@
 planner 通过 `maisaka.reply.before_post_process` 激活一轮回复后，插件用
 `send_service.after_send` 观察本轮全部出站消息（多分段也覆盖）。当出站消息静默
 `quiet_seconds` 秒**且本轮工具链已经停下来**、且本轮没有出现表情包组件时，按
-`probability` 概率抽取一张：
+`probability` 概率补发一张。
 
-- `emotion` 留空 → 随机抽取；
-- `emotion` 填情绪标签（即表情包描述/情绪词，如 `开心`）→ 按情绪抽取，取不到就跳过。
+从该次实际执行的 `reply_tool_args` 依次读取 `attach_emoji.emotion`（也支持纯字符串形式的 `attach_emoji`）、`expression_intent.tone`，以及旧宿主 `reply_reference` 中显式标注的回复语气。MaiBot 1.4.6 和 1.4.9 的 `chat_anlyze` 是必填对话分析。表情和表达意图是可选项，表达意图还受宿主的表达选择开关控制。
+
+有明确情绪时，用同义情绪和文字相似度为「据为己用」中可用的表情包评分，发送得分最高的一张。已知情绪没有匹配时跳过。该轮没有明确情绪时沿用旧逻辑，`emotion` 非空则按标签查找，留空则随机。
 
 **为什么"静默"还不够（0.14.2）**：planner 是 **action loop** —— `reply` 把消息发出去之后，
 宿主会带着工具结果**再请求一次模型**，模型完全可能在**下一轮**才调 `send_emoji`
@@ -645,7 +647,7 @@ planner 先发表情后回复（15 秒内）时同样不会补发。发送前统
 |---|---|---|
 | `enabled` | `True` | planner 这轮没发表情包时，按概率补发一个。 |
 | `probability` | `0.2` | 补发概率（0~1）。 **取值范围** `0~1`。 |
-| `emotion` | `''` | 补发时优先挑这个情绪标签的表情包；留空表示随机。 |
+| `emotion` | `''` | Planner 没给出明确情绪时使用的回退标签。留空则随机。 |
 | `quiet_seconds` | `4.0` | 群聊安静这么久、**且 planner 本轮不再有在途请求**时才考虑补发。 **取值范围** `0.5~`。 |
 | `round_window_seconds` | `90.0` | 判定「同一轮回复」的时间窗，也是等待 planner 收尾的上界。 **取值范围** `1~`。 |
 | `first_send_timeout_seconds` | `20.0` | 等首条消息出站的最长时间。 **取值范围** `0~`。 |
@@ -668,18 +670,18 @@ planner 先发表情后回复（15 秒内）时同样不会补发。发送前统
 适配器降级占位 `[emoji]` **不算**；`@阿米娅 [表情包: X]` 这类"前后有字"的也**不算**
 （规则就是"整条即表情包"）。
 
+触发时，将本次连击中最近 `threshold` 张表情包的描述和已有含义一起参与评分。各张参考等权，发送「据为己用」中综合得分最高的一张。没有匹配候选时跳过跟发。
+
 | `mode` | 行为 |
 |---|---|
-| `same` | 抽取与最后一个表情包描述相同情绪的一张（描述缺失则跳过） |
-| `specified` | 抽取 `emotion` 配置的指定情绪 |
-| `random` | 纯随机抽取 |
+| `same` | 根据当次最近一组表情包评分 |
+| `specified` | 将配置的 `emotion` 一起计分 |
+| `random` | 同样优先评分，只有缺少可评分参考时才随机回退 |
 
 **不会跟自己的表情包（0.7.0）**：宿主没有 self 过滤（`ignore_self_message` 是
 适配器侧行为），而 NapCat/SnowLuma 出站表情按 `image/sub_type=1` 下发、入站又会被
 判为 emoji 组件——适配器关闭"忽略自身消息"时，bot 自己刚发的表情会回环成入站
-表情并凑满连击。`ignore_self_messages`（默认开）按 `additional_config` 的
-`self_id`/`platform_io_account_id` 与发送者比对，剔除 bot 自身消息与 `*injected*`
-合成记录（既不计入、也不打断连击、也不进含义缓存）。
+表情并凑满连击。跟风统计始终忽略 bot 自身消息和 `*injected*` 合成记录，既不计入也不打断连击。
 `streak_window_seconds`（默认 120）控制连击保鲜：距上一条入站表情超过该时长即重新
 计数（旧版固定为 600 秒，安静群里前后相隔十分钟的表情也会被算作连击）。
 
@@ -693,14 +695,13 @@ planner 先发表情后回复（15 秒内）时同样不会补发。发送前统
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `True` | 群友连着发表情包时跟着发一个。 |
-| `mode` | `'same'` | 跟发方式：same 同款 / specified 指定情绪 / random 随机。 |
-| `threshold` | `2` | 连续多少条表情包后触发。 **取值范围** `1~`。 |
+| `mode` | `'same'` | 根据这轮的表情组评分、加入指定情绪或允许无参考时随机回退。 |
+| `threshold` | `2` | 连续触发条数，同时也是纳入评分的最近表情包张数。 **取值范围** `1~`。 |
 | `probability` | `0.4` | 触发后的跟发概率（0~1）。 **取值范围** `0~1`。 |
-| `emotion` | `''` | mode=specified 时用哪个情绪标签。 |
-| `ignore_self_messages` | `True` | 统计连击时不数 bot 自己的表情包。 |
+| `emotion` | `''` | mode=specified 时参与评分的额外情绪标签。 |
 | `streak_window_seconds` | `120.0` | 连击保鲜时间，超过就重新计数。 **取值范围** `10~`。 |
 
-### `[emoji_cooldown]` 聊天流表情包冷却
+### `[emoji_cooldown]` 全局表情包
 
 同一聊天流内，**任意来源**的表情包消息只要发出（planner 的 `send_emoji` 工具、
 其它插件、本插件自身）即进入 `seconds` 秒冷却，冷却期内本插件不会主动发送表情包
@@ -710,6 +711,8 @@ planner 先发表情后回复（15 秒内）时同样不会补发。发送前统
 `count_unstored`（默认开，0.7.0）：`storage_message=False`（只发不入库）的出站
 表情同样计入冷却。转发类等插件常用该参数发消息，不计入时本插件会被判为"本轮
 没有表情"，紧接着在别人的表情后面再补/跟一张。
+
+补发和跟风发送前都检查当前聊天流最近 `recent_message_limit` 条消息（默认 5 条，包含群友和 bot 的消息）。其中已有 bot 发过表情包就跳过，不开启或刷新表情包冷却。读取失败也不发送。填 `0` 可关闭这项检查，不影响时间冷却。
 
 > 行为变更（0.4.0）：原 `[emoji_after_reply] cooldown_seconds` 与
 > `[emoji_follow] cooldown_seconds` 两个独立冷却已移除，统一由本节控制。
@@ -721,6 +724,7 @@ planner 先发表情后回复（15 秒内）时同样不会补发。发送前统
 |---|---|---|
 | `seconds` | `180.0` | 同一会话里两次表情包之间的最小间隔（秒）。 **取值范围** `0~`。 |
 | `count_unstored` | `True` | 没能入库的表情包是否也计入冷却。 |
+| `recent_message_limit` | `5` | 发送前检查最近几条消息，`0` 表示关闭。 |
 
 ### `[text_rules]` 文本替换规则
 
@@ -815,10 +819,14 @@ disposal。拼图按从左到右、从上到下排序，标出 `FRAME` 编号与
 补录入口还包括新表情包注册与 planner 本轮所见表情包扫描；扫描只负责补录，不改请求。
 除升级队列外，不做周期性的全库 VLM 重识别。
 
+2.6.0 起宿主 WebUI 侧栏有「表情包含义库」维护页：浏览/排序/搜索、修改含义、禁用（登记
+`is_ban` 标记，不删库、不再注入与补录）、批量重生成，以及直接修改生成提示词（保存为
+「页面覆盖」，优先于本表 `generation_prompt`；清除覆盖回退本表配置）。
+
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 启用含义库与生成循环。 |
-| `generation_prompt` | `''` | 留空使用内置提示词；动图额外追加时序拼图阅读说明。 |
+| `generation_prompt` | `''` | 留空使用内置提示词；动图额外追加时序拼图阅读说明。维护页的「页面覆盖」优先于本字段。 |
 | `inject_into_chat_stream` | `true` | 把含义附在真实聊天流消息上。 |
 | `stream_generation_timeout_seconds` | `30.0` | 每条消息首次识别等待预算，0–120 秒；0 仅用缓存。 |
 | `model_task` | `'vlm'` | 视觉模型任务名。 |
@@ -966,6 +974,70 @@ disposal。拼图按从左到右、从上到下排序，标出 `FRAME` 编号与
 |---|---|---|
 | `enabled` | `True` | 是否启用 @ 冷却。 |
 | `seconds` | `15` | 冷却时长（秒）：同一聊天流两次 @ 的最小间隔；`0` = 不冷却（等于关闭）。 **取值范围** `0~`。 |
+
+### planner行为调控
+
+这组设置在 `[planner_wait]`。自动回复后等待、模型主动调用的定时 `wait` 和插件版 `stop` 可分别调整。
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `auto_reply_wait_enabled` | `true` | 启用普通群聊和私聊的自动回复后等待。 |
+| `auto_reply_wait_seconds` | `15` | 普通聊天单次等待的默认秒数。 |
+| `auto_reply_wait_probability` | `0.5` | 普通聊天中成功回复后安排等待的概率。 |
+| `auto_reply_wait_max_seconds` | `30` | 自动等待的单次上限，最大可设为 55 秒。联动和外部插件申请也受此限制。 |
+| `enabled` | `true` | 启用模型主动调用的连续定时等待限制。 |
+| `max_consecutive_waits` | `1` | 两次回复之间允许的定时 `wait` 次数。 |
+| `stop_enabled` | `true` | 启用可直接调用的插件版 `stop`。 |
+
+#### 回复后自动等待
+
+后处理插件在当前 Planner 工具批次内接续等待。确认本次回复送达后才计时，同一对话轮次最多安排 3 次。窗口内没有新消息时直接结束这一轮，等待到期本身不会发起 Planner 请求。有新消息时提前结束等待，由宿主按正常入站规则处理。模型已经指定的定时等待、Focus 共享 Planner 和宿主独立的群聊查看机制沿用各自规则。宿主无法提供本次回复回执时跳过自动等待。
+
+安装「属于麦麦的生活」后，陪伴目标私聊默认每次等待随机 5–15 秒，可在生活插件的联动模块关闭。其他普通群聊和私聊按 Bot 的精力和社交电量调整触发概率和时长。没有生活插件策略时，使用上表的普通聊天设置。
+
+#### 其他插件调用
+
+在调用插件清单的 `capabilities` 中声明 `api.call`。需要为当前回复指定等待时，从阻塞的 `maisaka.planner.after_response` 钩子调用。用 `HookOrder.NORMAL` 可在后处理的自动追加之前申请。将宿主传入的 `output_items` 原样交给 API，应用结果时保留钩子的其他字段。
+
+```python
+result = await self.ctx.api.call(
+    "github.cateye.better-post-processing.schedule_reply_wait",
+    version="1",
+    session_id=kwargs["session_id"],
+    output_items=kwargs["output_items"],
+    seconds=12,
+    probability=1.0,
+)
+if result.get("success") and result.get("applied"):
+    return {
+        "action": "continue",
+        "modified_kwargs": {**kwargs, "output_items": result["output_items"]},
+    }
+```
+
+`seconds` 接受正整数，省略时使用后处理插件配置的默认时长。`probability` 接受 `0` 到 `1`，显式申请默认按 `1.0` 计算。有效申请对当前这次回复使用自定概率，即使未抽中也不会再按默认策略抽一次。关闭自动追加后仍可通过 API 申请。申请受单次秒数上限、同一轮次数限制和已有等待安排约束。
+
+#### 连续定时等待与 `stop`
+
+普通群聊和私聊分别从自己的宿主工具回执计数。第一次 `wait(seconds=…)` 照常执行；达到上限后，宿主在执行前移除 `seconds`，`wait({})` 静默结束，不会像 `wait(seconds=0)` 那样立即复查。实际执行 `reply` 后重新计数。被新消息抢占的计划、没有回执的调用和失败的等待不计入。
+
+上限在每次 Planner 请求开始时判定。MaiBot 1.4.4–1.4.5 的轻量补全原本就只生成无参等待；从 1.4.6 起，轻量补全和普通 Planner 共用受限的 `wait` 声明。需要回复时只调用 `reply`，不要同批调用 `wait`，否则无参 `wait` 会静默结束整批。
+
+[MaiBot 1.4.4 合并了 Stop 和 Wait](https://github.com/Mai-with-u/MaiBot/blob/v1.4.4/changelogs/changelog.md#主要功能)。启用的插件版 `stop` 无需先调用 `tool_search`；不发送回复，结束本轮思考并等待新消息。它与等待限制独立开关。保存 `stop_enabled` 后，新 Planner 请求立即使用更新后的工具列表，无需重载插件。
+
+普通聊天中，单独调用 `stop` 会按原名记账。若同批只有 `stop` 和无参 `wait({})`，去掉重复的 `wait`，仍按 `stop` 记账；若还调用了 `reply`、定时 `wait` 等其他工具，则把 `stop` 改为无参 `wait`，由宿主静默截断整批。
+
+插件启动时在根目录生成 `planner_host_compatibility.json`。其中：
+
+- `plugin_version`：生成该文件的插件版本。升级时更新版本号并补入新默认值，保留手动追加的版本。
+- `disabled_host_versions`：整块静默的宿主版本。
+- `host_versions_with_stop`：宿主已有 `stop` 的版本，只阻止注册插件版 `stop`，不关闭等待限制。
+
+两个列表都可以填多个精确版本号，初始均包含受本插件支持范围内的 1.4.0–1.4.3。修改文件后重载插件；版本未知、超出 1.4.x 或兼容表无效时整块静默。图片与文字版 `/bpp` 都会显示原因。
+
+如安装方式会整个替换插件目录，请先备份此 JSON 并在新版启动前放回根目录，否则会按默认值重新生成。不要将 1.4.0–1.4.3 从默认名单移除：这些版本本身不支持无参 `wait`，也已提供内置 `stop`。
+
+连续定时等待限制保留 `reply.wait_seconds`，Focus 模式沿用宿主行为。只有匹配的宿主工具回执才参与计数。
 
 ### WebUI 显示与翻译（0.6.1；提示文本 0.11.1）
 

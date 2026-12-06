@@ -84,6 +84,9 @@ class EmojiStreamMixin:
             image_hash, description = refs[0]
             if not re.fullmatch(r"[0-9a-fA-F]{64}", image_hash):
                 continue
+            if image_hash in self._meaning_banned:
+                # 用户禁用的表情包：不附加含义，也不触发补录。
+                continue
             self._remember_inline_emoji_bytes({"raw_message": [component]})
             used_hash, meaning, image_format = self._meaning_store.content_for_hash(image_hash)
             if not meaning:
@@ -110,7 +113,7 @@ class EmojiStreamMixin:
             else:
                 plain_text += new_text
                 cursor = len(plain_text)
-            self._meaning_used.add(used_hash)
+            self._meaning_used[used_hash] = self._meaning_used.get(used_hash, 0) + 1
             hits += 1
         if not hits:
             return {"action": "continue"}

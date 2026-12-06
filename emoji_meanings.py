@@ -464,6 +464,7 @@ class EmojiMeaningStore:
             "CREATE TABLE IF NOT EXISTS meaning_reprocess (image_hash TEXT PRIMARY KEY, description TEXT NOT NULL)"
         )
         self._ensure_last_used_column()
+        self._ensure_webui_columns()
         self._conn.commit()
 
     def _ensure_last_used_column(self) -> None:
@@ -477,6 +478,20 @@ class EmojiMeaningStore:
         if "last_used_at" in columns:
             return
         conn.execute("ALTER TABLE emoji_meanings ADD COLUMN last_used_at REAL NOT NULL DEFAULT 0")
+        conn.commit()
+
+    def _ensure_webui_columns(self) -> None:
+        """给旧库补上 ``use_count`` 与 ``is_ban`` 列（2.6.0 含义库维护页新增）；幂等。
+
+        升级后所有没有用量记录的表情包 ``use_count`` 默认为 0，从升级后开始统计；
+        ``is_ban`` 默认 0（正常）。禁用只登记标记，不删除记录。
+        """
+        conn = self._require_conn()
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(emoji_meanings)")}
+        if "use_count" not in columns:
+            conn.execute("ALTER TABLE emoji_meanings ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0")
+        if "is_ban" not in columns:
+            conn.execute("ALTER TABLE emoji_meanings ADD COLUMN is_ban INTEGER NOT NULL DEFAULT 0")
         conn.commit()
 
     def close(self) -> None:
@@ -591,6 +606,7 @@ class EmojiMeaningStore:
         命中顺序：① ``image_hash`` 主键；② 未命中且有描述时回退 ``desc:<描述>`` 遗留键
         （0.12.2 及更早按描述存下来的行）。返回的**描述取库里的值**，因此即使宿主还没给这个
         表情生成描述（消息里只有 ``[表情包]``），注入文本里也能带上标签。
+        已禁用（``is_ban=1``）的记录不参与解析——插件不再为其提供含义。
         """
         unique: List[Tuple[str, str]] = []
         seen: set[str] = set()
@@ -611,12 +627,12 @@ class EmojiMeaningStore:
             row = None
             if normalized_hash:
                 row = conn.execute(
-                    "SELECT meaning, description FROM emoji_meanings WHERE image_hash = ?",
+                    "SELECT meaning, description FROM emoji_meanings WHERE image_hash = ? AND is_ban = 0",
                     (normalized_hash,),
                 ).fetchone()
             if row is None and normalized_desc:
                 row = conn.execute(
-                    "SELECT meaning, description FROM emoji_meanings WHERE image_hash = ?",
+                    "SELECT meaning, description FROM emoji_meanings WHERE image_hash = ? AND is_ban = 0",
                     (legacy_key(normalized_desc),),
                 ).fetchone()
             if row is None:
@@ -638,7 +654,7 @@ class EmojiMeaningStore:
         if not normalized_hash:
             return "", "", ""
         row = self._require_conn().execute(
-            "SELECT image_hash, meaning, image_format FROM emoji_meanings WHERE image_hash = ?",
+            "SELECT image_hash, meaning, image_format FROM emoji_meanings WHERE image_hash = ? AND is_ban = 0",
             (normalized_hash,),
         ).fetchone()
         if not row:
@@ -659,7 +675,7 @@ class EmojiMeaningStore:
         conn = self._require_conn()
         row = conn.execute(
             "SELECT image_hash, meaning, image_format FROM emoji_meanings "
-            "WHERE description = ? AND TRIM(meaning) <> '' "
+            "WHERE description = ? AND TRIM(meaning) <> '' AND is_ban = 0 "
             "ORDER BY LENGTH(meaning) DESC LIMIT 1",
             (normalized_desc,),
         ).fetchone()
@@ -670,7 +686,7 @@ class EmojiMeaningStore:
         row = conn.execute(
             "SELECT m.image_hash, m.meaning, m.image_format FROM emoji_meaning_aliases AS a "
             "JOIN emoji_meanings AS m ON m.image_hash = a.image_hash "
-            "WHERE a.description = ? AND TRIM(m.meaning) <> '' "
+            "WHERE a.description = ? AND TRIM(m.meaning) <> '' AND m.is_ban = 0 "
             "ORDER BY LENGTH(m.meaning) DESC LIMIT 1",
             (normalized_desc,),
         ).fetchone()
@@ -744,23 +760,31 @@ class EmojiMeaningStore:
                 found[str(image_hash)] = str(description or "").strip()
         return found
 
-    def touch_usage(self, image_hashes: "Sequence[str]", now: float) -> int:
+    def touch_usage(self, image_hashes: "Sequence[str]", now: float, counts: Optional[Dict[str, int]] = None) -> int:
         """把 ``last_used_at`` 回写成 ``now``（供 TTL 淘汰判断"最近用过"）；返回更新行数。
 
         调用方在**内存**里攒用量、由后台循环批量回写，所以热路径（每次请求的标签改写）
-        不会产生任何写库动作。
+        不会产生任何写库动作。``counts`` 给出每个 hash 本批次的实际使用次数时，
+        ``use_count`` 按次数累加（2.6.0 起供维护页排序）；缺省按每条 1 次计。
         """
         keys = [str(item or "").strip() for item in image_hashes]
         keys = [key for key in keys if key]
         if not keys:
             return 0
         conn = self._require_conn()
-        placeholders = ",".join("?" for _ in keys)
-        cursor = conn.execute(
-            f"UPDATE emoji_meanings SET last_used_at = ? WHERE image_hash IN ({placeholders})",
-            (float(now), *keys),
-        )
-        changed = int(cursor.rowcount or 0)
+        if counts:
+            cursor = conn.executemany(
+                "UPDATE emoji_meanings SET last_used_at = ?, use_count = use_count + ? WHERE image_hash = ?",
+                [(float(now), max(1, int(counts.get(key, 1))), key) for key in keys],
+            )
+            changed = int(cursor.rowcount or 0)
+        else:
+            placeholders = ",".join("?" for _ in keys)
+            cursor = conn.execute(
+                f"UPDATE emoji_meanings SET last_used_at = ?, use_count = use_count + 1 WHERE image_hash IN ({placeholders})",
+                (float(now), *keys),
+            )
+            changed = int(cursor.rowcount or 0)
         # 即使一行都没改到也要收尾：DML 会开启事务，不提交会让这条连接一直持有写锁。
         conn.commit()
         return changed
@@ -777,6 +801,7 @@ class EmojiMeaningStore:
 
         "最近活跃时间" = ``MAX(last_used_at, updated_at, created_at)`` —— 三者取最大，
         所以**活跃使用的含义不会被误删**（每次注入都会回写 ``last_used_at``）。
+        已禁用（``is_ban=1``）的记录**不淘汰**：禁用是用户的明确保留决定，不删库。
         ``ttl_days <= 0`` 表示不淘汰，直接返回 0。
         """
         try:
@@ -791,6 +816,7 @@ class EmojiMeaningStore:
         rows = conn.execute(
             "SELECT image_hash FROM emoji_meanings "
             "WHERE image_hash NOT IN (SELECT image_hash FROM meaning_reprocess) "
+            "AND is_ban = 0 "
             "AND MAX(last_used_at, updated_at, created_at) < ? LIMIT ?",
             (cutoff, batch),
         ).fetchall()
@@ -805,10 +831,143 @@ class EmojiMeaningStore:
         conn.commit()
         return removed
 
+    # ------------------------------------------------------------------
+    # 维护页（2.6.0）：禁用标记、含义编辑、分页列表与提示词覆盖
+    # ------------------------------------------------------------------
+
+    def is_banned(self, image_hash: str) -> bool:
+        """该 hash 是否被用户禁用（主键单行查询）；不存在视为未禁用。"""
+        normalized_hash = str(image_hash or "").strip()
+        if not normalized_hash:
+            return False
+        row = self._require_conn().execute(
+            "SELECT is_ban FROM emoji_meanings WHERE image_hash = ?", (normalized_hash,)
+        ).fetchone()
+        return bool(row and row[0])
+
+    def banned_hashes(self) -> set[str]:
+        """全部已禁用的 hash（插件启动时载入内存，热路径免查库）。"""
+        rows = self._require_conn().execute(
+            "SELECT image_hash FROM emoji_meanings WHERE is_ban = 1"
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def set_ban(self, image_hash: str, banned: bool) -> bool:
+        """登记/解除禁用标记（**不删除记录**）；返回是否存在该记录。"""
+        normalized_hash = str(image_hash or "").strip()
+        if not normalized_hash:
+            return False
+        conn = self._require_conn()
+        cursor = conn.execute(
+            "UPDATE emoji_meanings SET is_ban = ? WHERE image_hash = ?",
+            (1 if banned else 0, normalized_hash),
+        )
+        changed = int(cursor.rowcount or 0) > 0
+        conn.commit()
+        return changed
+
+    def update_meaning(self, image_hash: str, meaning: str) -> bool:
+        """用户手动修改含义文本（压平空白；空文本拒绝）；返回是否更新成功。"""
+        normalized_hash = str(image_hash or "").strip()
+        normalized_meaning = " ".join(str(meaning or "").split())
+        if not normalized_hash or not normalized_meaning:
+            return False
+        conn = self._require_conn()
+        cursor = conn.execute(
+            "UPDATE emoji_meanings SET meaning = ?, updated_at = ? WHERE image_hash = ?",
+            (normalized_meaning, time.time(), normalized_hash),
+        )
+        changed = int(cursor.rowcount or 0) > 0
+        conn.commit()
+        return changed
+
+    def list_page(
+        self,
+        *,
+        sort_by: str = "created_at",
+        descending: bool = True,
+        offset: int = 0,
+        limit: int = 24,
+        status: str = "all",
+        keyword: str = "",
+    ) -> Tuple[int, List[Dict[str, Any]]]:
+        """维护页分页列表：返回 ``(总条数, 记录列表)``。
+
+        排序键：``created_at``（收录时间，插件自己入库的时刻）/ ``use_count``（使用次数）/
+        ``last_used_at``（最后使用时间）；同值按 ``rowid``（数据库添加顺序）排。
+        ``status``：all / normal / banned；``keyword`` 对描述与含义做包含匹配。
+        """
+        columns = {
+            "created_at": "created_at",
+            "use_count": "use_count",
+            "last_used_at": "last_used_at",
+        }
+        column = columns.get(str(sort_by or ""), "created_at")
+        direction = "DESC" if descending else "ASC"
+        where: List[str] = []
+        params: List[Any] = []
+        if status == "normal":
+            where.append("is_ban = 0")
+        elif status == "banned":
+            where.append("is_ban = 1")
+        normalized_keyword = str(keyword or "").strip()
+        if normalized_keyword:
+            escaped = normalized_keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where.append("(description LIKE ? ESCAPE '\\' OR meaning LIKE ? ESCAPE '\\')")
+            params.extend([f"%{escaped}%", f"%{escaped}%"])
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        conn = self._require_conn()
+        total_row = conn.execute(f"SELECT COUNT(*) FROM emoji_meanings{clause}", params).fetchone()
+        total = int(total_row[0]) if total_row else 0
+        rows = conn.execute(
+            "SELECT image_hash, description, meaning, image_format, source, created_at, updated_at,"
+            " last_used_at, use_count, is_ban"
+            f" FROM emoji_meanings{clause} ORDER BY {column} {direction}, rowid {direction} LIMIT ? OFFSET ?",
+            [*params, max(1, int(limit)), max(0, int(offset))],
+        ).fetchall()
+        items = [
+            {
+                "image_hash": str(row[0]),
+                "description": str(row[1] or ""),
+                "meaning": str(row[2] or ""),
+                "image_format": str(row[3] or ""),
+                "source": str(row[4] or ""),
+                "created_at": float(row[5] or 0),
+                "updated_at": float(row[6] or 0),
+                "last_used_at": float(row[7] or 0),
+                "use_count": int(row[8] or 0),
+                "is_ban": bool(row[9]),
+            }
+            for row in rows
+        ]
+        return total, items
+
+    def get_prompt_override(self) -> str:
+        """维护页保存的生成提示词覆盖（空串表示未设置，回退配置/内置提示词）。"""
+        row = self._require_conn().execute(
+            "SELECT value FROM meaning_metadata WHERE key = 'generation_prompt_override'"
+        ).fetchone()
+        return str(row[0]) if row else ""
+
+    def set_prompt_override(self, text: str) -> None:
+        """保存/清除维护页的生成提示词覆盖（空文本清除，回退配置/内置提示词）。"""
+        normalized = str(text or "").strip()
+        conn = self._require_conn()
+        with conn:
+            if normalized:
+                conn.execute(
+                    "INSERT INTO meaning_metadata (key, value) VALUES ('generation_prompt_override', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (normalized,),
+                )
+            else:
+                conn.execute("DELETE FROM meaning_metadata WHERE key = 'generation_prompt_override'")
+
     def export_json(self) -> str:
         """导出全部记录为 JSON 文本（调试/查看用）。"""
         rows = self._require_conn().execute(
-            "SELECT image_hash, description, meaning, image_format, source, created_at, updated_at"
+            "SELECT image_hash, description, meaning, image_format, source, created_at, updated_at,"
+            " last_used_at, use_count, is_ban"
             " FROM emoji_meanings ORDER BY updated_at DESC"
         ).fetchall()
         payload = [
@@ -820,6 +979,9 @@ class EmojiMeaningStore:
                 "source": row[4],
                 "created_at": row[5],
                 "updated_at": row[6],
+                "last_used_at": row[7],
+                "use_count": row[8],
+                "is_ban": bool(row[9]),
             }
             for row in rows
         ]

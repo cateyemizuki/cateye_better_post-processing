@@ -1,4 +1,5 @@
 /config.toml
+/planner_host_compatibility.json
 __pycache__/
 *.pyc
 .venv/
