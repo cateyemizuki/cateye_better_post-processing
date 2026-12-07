@@ -15,11 +15,17 @@ import asyncio
 import base64
 import io
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 from maibot_sdk import API
 
-from ..emoji_meanings import DEFAULT_GENERATION_PROMPT, LEGACY_KEY_PREFIX, detect_image_format
+from ..emoji_meanings import (
+    ANIMATION_GENERATION_GUIDANCE,
+    DEFAULT_GENERATION_PROMPT,
+    LEGACY_KEY_PREFIX,
+    detect_image_format,
+)
 
 # 原图直接回传的字节上限：base64 后约 453 KB，加上其余字段仍小于宿主 512 KiB 返回预算。
 _ORIGINAL_IMAGE_MAX_BYTES = 340_000
@@ -114,6 +120,10 @@ class EmojiMeaningWebUIMixin:
             normalized_hash = resolved
         image_base64 = await self._load_emoji_bytes_by_hash(normalized_hash)
         if not image_base64:
+            self.ctx.logger.debug(
+                "维护页取图失败（hash=%s，宿主根=%d 个）：约定路径与 Images.full_path 均未读到文件",
+                normalized_hash[:12], len(self._resolve_host_roots()),
+            )
             return empty
         source_format = detect_image_format(image_base64)
         raw_size = len(image_base64) * 3 // 4
@@ -134,19 +144,30 @@ class EmojiMeaningWebUIMixin:
             "thumbnail": True,
         }
 
-    @API("emoji_meanings.prompt", description="读取生成提示词：维护页覆盖、配置项与内置默认", version="1")
+    @API("emoji_meanings.prompt", description="读取生成提示词：基础与动图时序说明各自的覆盖、配置与内置默认", version="1")
     async def api_meanings_prompt(self) -> Dict[str, Any]:
         override = self._meaning_store.get_prompt_override() if self._meaning_store is not None else ""
         config_prompt = self.config.emoji_meaning.generation_prompt.strip()
         effective = override or config_prompt or DEFAULT_GENERATION_PROMPT
         source = "override" if override else ("config" if config_prompt else "default")
+        animation_override = self._meaning_store.get_animation_override() if self._meaning_store is not None else ""
         return {
             "override": override,
             "config_prompt": config_prompt,
             "default_prompt": DEFAULT_GENERATION_PROMPT,
             "effective": effective,
             "source": source,
+            "animation_override": animation_override,
+            "animation_default": ANIMATION_GENERATION_GUIDANCE,
+            "animation_effective": animation_override or ANIMATION_GENERATION_GUIDANCE,
+            "animation_source": "override" if animation_override else "default",
         }
+
+    @API("emoji_meanings.usage", description="含义生成 token 消耗统计：24小时/7天/30天/累计", version="1")
+    async def api_meanings_usage(self) -> Dict[str, Any]:
+        if self._meaning_store is None:
+            return {"available": False, "windows": {}}
+        return {"available": True, "windows": self._meaning_store.token_usage_stats(time.time())}
 
     # ------------------------------------------------------------------
     # 动作
@@ -209,11 +230,19 @@ class EmojiMeaningWebUIMixin:
             self.ctx.logger.info("维护页请求重生成 %d 条表情包含义（跳过禁用 %d / 不存在 %d）", queued, skipped_banned, skipped_missing)
         return {"queued": queued, "skipped_banned": skipped_banned, "skipped_missing": skipped_missing}
 
-    @API("emoji_meanings.set_prompt", description="保存维护页的生成提示词覆盖（空文本清除覆盖）", version="1")
-    async def api_meanings_set_prompt(self, prompt: str = "") -> Dict[str, Any]:
+    @API("emoji_meanings.set_prompt", description="保存维护页的提示词覆盖（空文本清除；动图说明参数缺省时不动）", version="1")
+    async def api_meanings_set_prompt(self, prompt: str = "", animation_guidance: Optional[str] = None) -> Dict[str, Any]:
         if self._meaning_store is None:
             return {"saved": False, "reason": "含义库不可用"}
         text = str(prompt or "").strip()
         self._meaning_store.set_prompt_override(text)
-        self.ctx.logger.info("维护页已%s生成提示词覆盖", "保存" if text else "清除")
-        return {"saved": True, "override": text}
+        animation_saved = False
+        if animation_guidance is not None:
+            self._meaning_store.set_animation_override(str(animation_guidance))
+            animation_saved = True
+        self.ctx.logger.info(
+            "维护页已%s生成提示词覆盖%s",
+            "保存" if text else "清除",
+            "，并更新动图时序说明" if animation_saved else "",
+        )
+        return {"saved": True, "override": text, "animation_saved": animation_saved}

@@ -118,7 +118,9 @@ class EmojiRecognitionMixin:
             if normalized is None:
                 raise RuntimeError(f"图片格式不可用或动图抽帧失败/超限（{source_format or '未知'}）")
             image_payload, image_format = normalized
-            meaning = await self._generate_emoji_meaning(description, image_payload, image_format, animated=animated)
+            meaning = await self._generate_emoji_meaning(
+                description, image_payload, image_format, animated=animated, image_hash=image_hash
+            )
             if self._meaning_store.is_banned(image_hash):
                 # 生成期间被用户禁用：丢弃本次结果，不写库。
                 self.ctx.logger.info("表情包已被禁用，丢弃本次识别结果（hash=%s）", image_hash[:12])

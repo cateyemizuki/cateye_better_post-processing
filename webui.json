@@ -1,6 +1,7 @@
 {
   "schema_version": 2,
   "required_capabilities": ["custom_pages", "structured_arguments"],
+  "workspace_title": "更好的消息后处理",
   "pages": [
     {
       "id": "emoji-meanings",
@@ -32,6 +33,10 @@
         },
         "prompt": {
           "api": "emoji_meanings.prompt",
+          "version": "1"
+        },
+        "usage": {
+          "api": "emoji_meanings.usage",
           "version": "1"
         }
       },
@@ -78,7 +83,8 @@
           "api": "emoji_meanings.set_prompt",
           "version": "1",
           "parameters": {
-            "prompt": { "type": "string", "max_length": 4000 }
+            "prompt": { "type": "string", "max_length": 4000 },
+            "animation_guidance": { "type": "string", "max_length": 4000 }
           }
         }
       }

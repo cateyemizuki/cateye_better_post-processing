@@ -8,19 +8,19 @@
   /* 颜色与字体全部走宿主注入的 --maibot-* 变量，随宿主主题（含暗色）切换。 */
   body { margin: 0; padding: 16px; font-family: var(--maibot-font-body, system-ui, sans-serif); }
   h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 14px; margin: 0; }
   .page-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
   .summary { color: var(--maibot-muted, #6b7280); font-size: 13px; }
   .spacer { flex: 1; }
+  .view-nav { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
   .card {
     background: var(--maibot-surface, #fff);
     border: 1px solid var(--maibot-border, #e5e7eb);
     border-radius: var(--maibot-radius, 10px);
   }
-  .prompt-card { padding: 14px 16px; margin-bottom: 12px; }
-  .prompt-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .prompt-head strong { font-size: 14px; }
-  .prompt-body { margin-top: 10px; }
-  .prompt-body textarea { width: 100%; box-sizing: border-box; min-height: 96px; resize: vertical; }
+  .panel { padding: 14px 16px; margin-bottom: 12px; }
+  .panel-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .panel textarea { width: 100%; box-sizing: border-box; min-height: 88px; resize: vertical; }
   .hint { color: var(--maibot-muted, #6b7280); font-size: 12px; margin: 6px 0; line-height: 1.5; }
   .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
   .toolbar label { font-size: 13px; color: var(--maibot-muted, #6b7280); }
@@ -65,6 +65,8 @@
   details.defaults { margin-top: 8px; font-size: 12px; color: var(--maibot-muted, #6b7280); }
   details.defaults pre { white-space: pre-wrap; word-break: break-all; font-family: var(--maibot-font-mono, monospace); margin: 6px 0 0; }
   .disabled-note { padding: 8px 12px; margin-bottom: 10px; font-size: 13px; border: 1px solid var(--maibot-border, #e5e7eb); border-radius: var(--maibot-radius, 10px); background: var(--maibot-soft, #f3f4f6); }
+  .usage-table-wrap { overflow-x: auto; }
+  .usage-table td, .usage-table th { white-space: nowrap; }
 </style>
 </head>
 <body class="maibot-page">
@@ -75,62 +77,106 @@
     <button class="maibot-button" id="refresh-btn" type="button">刷新</button>
   </div>
 
-  <div class="disabled-note" id="disabled-note" hidden>含义库功能已在插件配置中关闭：新消息不再附加含义，但仍可在此浏览与维护已有记录。</div>
+  <nav class="view-nav">
+    <button class="maibot-button maibot-button-primary" id="nav-meanings" type="button" aria-pressed="true">含义维护</button>
+    <button class="maibot-button" id="nav-settings" type="button" aria-pressed="false">提示词与用量</button>
+  </nav>
 
-  <section class="card prompt-card">
-    <div class="prompt-head">
-      <strong>生成提示词</strong>
-      <span class="maibot-badge" id="prompt-source">读取中</span>
-      <span class="spacer"></span>
-      <button class="maibot-button" id="prompt-toggle" type="button" aria-expanded="false">展开</button>
+  <!-- ============ 视图一：含义维护（默认主页） ============ -->
+  <section id="view-meanings">
+    <div class="disabled-note" id="disabled-note" hidden>含义库功能已在插件配置中关闭：新消息不再附加含义，但仍可在此浏览与维护已有记录。</div>
+
+    <div class="toolbar">
+      <label for="sort-by">排序</label>
+      <select class="maibot-select" id="sort-by">
+        <option value="created_at">收录时间</option>
+        <option value="use_count">使用次数</option>
+        <option value="last_used_at">最后使用</option>
+      </select>
+      <button class="maibot-button" id="order-btn" type="button" title="切换正序/倒序">倒序 ↓</button>
+      <label for="status-filter">状态</label>
+      <select class="maibot-select" id="status-filter">
+        <option value="all">全部</option>
+        <option value="normal">正常</option>
+        <option value="banned">已禁用</option>
+      </select>
+      <input class="maibot-input" id="keyword" type="search" maxlength="200" placeholder="搜索描述或含义…">
+      <button class="maibot-button" id="search-btn" type="button">搜索</button>
     </div>
-    <div class="prompt-body" id="prompt-body" hidden>
+
+    <div class="selection-bar" id="selection-bar" hidden>
+      <span id="selection-count"></span>
+      <button class="maibot-button maibot-button-primary" id="batch-regen" type="button">批量重生成</button>
+      <button class="maibot-button" id="selection-clear" type="button">清空选择</button>
+      <span class="hint" style="margin:0">重生成在后台按批次进行，完成后点「刷新」查看。</span>
+    </div>
+
+    <div class="grid" id="grid"></div>
+    <div class="state-text" id="state-text">读取中…</div>
+
+    <nav class="pagination">
+      <button class="maibot-button" id="prev-btn" type="button">上一页</button>
+      <span id="page-info"></span>
+      <button class="maibot-button" id="next-btn" type="button">下一页</button>
+    </nav>
+  </section>
+
+  <!-- ============ 视图二：提示词与用量 ============ -->
+  <section id="view-settings" hidden>
+    <section class="card panel">
+      <div class="panel-head">
+        <h2>基础生成提示词</h2>
+        <span class="maibot-badge" id="prompt-source">读取中</span>
+      </div>
       <textarea class="maibot-input" id="prompt-text" maxlength="4000" placeholder="描述你希望视觉模型如何概括表情包内容"></textarea>
-      <p class="hint">保存后作为「页面覆盖」优先生效；清空并保存则回退到插件配置里的提示词，配置也为空时用内置默认。动图会在提示词后自动附加时序拼图的阅读说明。</p>
+      <p class="hint">静态图与动图共用这条基础提示词。保存后作为「页面覆盖」优先生效；清空并保存则回退到插件配置里的提示词，配置也为空时用内置默认。</p>
       <div class="card-actions">
-        <button class="maibot-button maibot-button-primary" id="prompt-save" type="button">保存提示词</button>
+        <button class="maibot-button maibot-button-primary" id="prompt-save" type="button">保存基础提示词</button>
         <button class="maibot-button" id="prompt-clear" type="button">清除页面覆盖</button>
       </div>
       <details class="defaults">
         <summary>查看内置默认提示词</summary>
         <pre id="prompt-default"></pre>
       </details>
-    </div>
+    </section>
+
+    <section class="card panel">
+      <div class="panel-head">
+        <h2>动图时序说明（GIF 等动图专用）</h2>
+        <span class="maibot-badge" id="animation-source">读取中</span>
+      </div>
+      <textarea class="maibot-input" id="animation-text" maxlength="4000" placeholder="告诉模型如何阅读时序拼图"></textarea>
+      <p class="hint">GIF 与其它动图会先抽帧拼成带帧序和时间的时序拼图，再在基础提示词后追加这段说明。保存为「页面覆盖」；清空并保存回退内置说明。</p>
+      <div class="card-actions">
+        <button class="maibot-button maibot-button-primary" id="animation-save" type="button">保存动图说明</button>
+        <button class="maibot-button" id="animation-clear" type="button">清除页面覆盖</button>
+      </div>
+      <details class="defaults">
+        <summary>查看内置默认说明</summary>
+        <pre id="animation-default"></pre>
+      </details>
+    </section>
+
+    <section class="card panel">
+      <div class="panel-head">
+        <h2>Token 消耗统计</h2>
+        <span class="spacer"></span>
+        <button class="maibot-button" id="usage-refresh" type="button">刷新统计</button>
+      </div>
+      <p class="hint">统计本插件生成表情包含义消耗的 token，自 2.6.1 升级后开始记录（此前的生成没有用量数据）。缓存命中为供应商提示词缓存口径，仅供参考。</p>
+      <div class="usage-table-wrap">
+        <table class="maibot-table usage-table">
+          <thead>
+            <tr><th>窗口</th><th>生成次数</th><th>其中动图</th><th>输入 tokens</th><th>输出 tokens</th><th>总 tokens</th><th>缓存命中</th></tr>
+          </thead>
+          <tbody id="usage-body">
+            <tr><td colspan="7">读取中…</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="hint" id="usage-note"></p>
+    </section>
   </section>
-
-  <div class="toolbar">
-    <label for="sort-by">排序</label>
-    <select class="maibot-select" id="sort-by">
-      <option value="created_at">收录时间</option>
-      <option value="use_count">使用次数</option>
-      <option value="last_used_at">最后使用</option>
-    </select>
-    <button class="maibot-button" id="order-btn" type="button" title="切换正序/倒序">倒序 ↓</button>
-    <label for="status-filter">状态</label>
-    <select class="maibot-select" id="status-filter">
-      <option value="all">全部</option>
-      <option value="normal">正常</option>
-      <option value="banned">已禁用</option>
-    </select>
-    <input class="maibot-input" id="keyword" type="search" maxlength="200" placeholder="搜索描述或含义…">
-    <button class="maibot-button" id="search-btn" type="button">搜索</button>
-  </div>
-
-  <div class="selection-bar" id="selection-bar" hidden>
-    <span id="selection-count"></span>
-    <button class="maibot-button maibot-button-primary" id="batch-regen" type="button">批量重生成</button>
-    <button class="maibot-button" id="selection-clear" type="button">清空选择</button>
-    <span class="hint" style="margin:0">重生成在后台按批次进行，完成后点「刷新」查看。</span>
-  </div>
-
-  <div class="grid" id="grid"></div>
-  <div class="state-text" id="state-text">读取中…</div>
-
-  <nav class="pagination">
-    <button class="maibot-button" id="prev-btn" type="button">上一页</button>
-    <span id="page-info"></span>
-    <button class="maibot-button" id="next-btn" type="button">下一页</button>
-  </nav>
 
   <div id="toast" role="status"></div>
 
@@ -139,6 +185,7 @@
   const grid = $("grid"), stateText = $("state-text"), toast = $("toast");
 
   const state = {
+    view: "meanings",
     sortBy: "created_at", order: "desc", status: "all", keyword: "",
     page: 1, pageSize: 24, total: 0, items: [], available: true,
     selected: new Set(),
@@ -189,6 +236,24 @@
     stateText.hidden = !text;
   }
 
+  /* ---------- 视图切换 ---------- */
+  function switchView(view) {
+    state.view = view;
+    $("view-meanings").hidden = view !== "meanings";
+    $("view-settings").hidden = view !== "settings";
+    $("nav-meanings").classList.toggle("maibot-button-primary", view === "meanings");
+    $("nav-settings").classList.toggle("maibot-button-primary", view === "settings");
+    $("nav-meanings").setAttribute("aria-pressed", String(view === "meanings"));
+    $("nav-settings").setAttribute("aria-pressed", String(view === "settings"));
+    $("summary").textContent = view === "meanings" ? summaryText() : "";
+    if (view === "settings") { loadPrompt(); loadUsage(); }
+  }
+  function summaryText() {
+    if (!state.available) return "";
+    const banned = state.items.filter((item) => item.is_ban).length;
+    return `共 ${state.total} 条记录${state.status === "all" && banned ? `（本页含 ${banned} 条已禁用）` : ""}`;
+  }
+
   /* ---------- 列表 ---------- */
   async function loadList() {
     setStateText("读取中…");
@@ -211,7 +276,7 @@
         setStateText("");
         renderGrid();
       }
-      renderSummary();
+      if (state.view === "meanings") $("summary").textContent = summaryText();
       renderPagination();
       renderSelectionBar();
     } catch (err) {
@@ -220,12 +285,6 @@
     }
   }
 
-  function renderSummary() {
-    const banned = state.items.filter((item) => item.is_ban).length;
-    $("summary").textContent = state.available
-      ? `共 ${state.total} 条记录${state.status === "all" && banned ? `（本页含 ${banned} 条已禁用）` : ""}`
-      : "";
-  }
   function renderPagination() {
     const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
     $("page-info").textContent = `第 ${state.page} / ${pages} 页 · 共 ${state.total} 条`;
@@ -440,7 +499,7 @@
           await loadList();   // 当前筛选下它不该再出现
         } else {
           replaceCard(item);
-          renderSummary();
+          if (state.view === "meanings") $("summary").textContent = summaryText();
         }
       } else {
         showToast("操作失败：" + (result.reason || "记录不存在"), true);
@@ -480,7 +539,7 @@
     $("selection-count").textContent = `已选 ${count} 项`;
   }
 
-  /* ---------- 提示词 ---------- */
+  /* ---------- 提示词（基础 + 动图时序说明） ---------- */
   const SOURCE_LABEL = { override: "页面覆盖", config: "插件配置", default: "内置默认" };
   async function loadPrompt() {
     try {
@@ -488,15 +547,20 @@
       $("prompt-text").value = result.effective || "";
       $("prompt-source").textContent = SOURCE_LABEL[result.source] || result.source;
       $("prompt-default").textContent = result.default_prompt || "";
-    } catch (err) {
+      $("animation-text").value = result.animation_effective || "";
+      $("animation-source").textContent = SOURCE_LABEL[result.animation_source] || result.animation_source;
+      $("animation-default").textContent = result.animation_default || "";
+    } catch {
       $("prompt-source").textContent = "读取失败";
+      $("animation-source").textContent = "读取失败";
     }
   }
-  async function savePrompt(text) {
+  // 两个覆盖存在同一条 action 里：保存任一条都带上另一条的当前值，避免误清。
+  async function savePrompts(baseText, animationText, message) {
     try {
-      const result = await action("set_prompt", { prompt: text });
+      const result = await action("set_prompt", { prompt: baseText, animation_guidance: animationText });
       if (result.saved) {
-        showToast(text.trim() ? "提示词已保存，之后生成的含义将使用它" : "已清除页面覆盖，回退到插件配置/内置提示词");
+        showToast(message);
         await loadPrompt();
       } else {
         showToast("保存失败：" + (result.reason || "含义库不可用"), true);
@@ -506,8 +570,51 @@
     }
   }
 
+  /* ---------- Token 用量 ---------- */
+  const WINDOW_LABEL = { "24h": "24 小时", "7d": "7 天", "30d": "30 天", "all": "累计" };
+  async function loadUsage() {
+    const body = $("usage-body");
+    try {
+      const result = await query("usage");
+      if (!result.available) {
+        body.replaceChildren(rowOf(["含义库不可用，无法统计"]));
+        return;
+      }
+      const rows = [];
+      for (const key of ["24h", "7d", "30d", "all"]) {
+        const w = result.windows[key];
+        if (!w) continue;
+        rows.push(rowOf([
+          WINDOW_LABEL[key], String(w.calls), String(w.animated_calls),
+          w.prompt_tokens.toLocaleString("zh-CN"), w.completion_tokens.toLocaleString("zh-CN"),
+          w.total_tokens.toLocaleString("zh-CN"), w.cache_hit_tokens.toLocaleString("zh-CN"),
+        ]));
+      }
+      body.replaceChildren(...rows);
+      $("usage-note").textContent = result.windows.all && result.windows.all.calls === 0
+        ? "还没有生成记录：升级后首次生成含义时开始累计。"
+        : "";
+    } catch (err) {
+      body.replaceChildren(rowOf(["读取失败：" + (err && err.message ? err.message : String(err))]));
+    }
+  }
+  function rowOf(cells) {
+    const tr = document.createElement("tr");
+    for (const text of cells) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      tr.append(td);
+    }
+    return tr;
+  }
+
   /* ---------- 事件绑定 ---------- */
-  $("refresh-btn").addEventListener("click", () => { loadList(); loadPrompt(); });
+  $("nav-meanings").addEventListener("click", () => switchView("meanings"));
+  $("nav-settings").addEventListener("click", () => switchView("settings"));
+  $("refresh-btn").addEventListener("click", () => {
+    if (state.view === "meanings") loadList();
+    else { loadPrompt(); loadUsage(); }
+  });
   $("sort-by").addEventListener("change", (event) => { state.sortBy = event.target.value; state.page = 1; loadList(); });
   $("order-btn").addEventListener("click", () => {
     state.order = state.order === "desc" ? "asc" : "desc";
@@ -526,19 +633,16 @@
     for (const box of grid.querySelectorAll(".select-box")) box.checked = false;
     renderSelectionBar();
   });
-  $("prompt-toggle").addEventListener("click", () => {
-    const body = $("prompt-body");
-    body.hidden = !body.hidden;
-    $("prompt-toggle").textContent = body.hidden ? "展开" : "收起";
-    $("prompt-toggle").setAttribute("aria-expanded", String(!body.hidden));
-  });
-  $("prompt-save").addEventListener("click", () => savePrompt($("prompt-text").value));
-  $("prompt-clear").addEventListener("click", () => savePrompt(""));
+  $("prompt-save").addEventListener("click", () => savePrompts($("prompt-text").value, $("animation-text").value, "基础提示词已保存，之后生成的含义将使用它"));
+  $("prompt-clear").addEventListener("click", () => savePrompts("", $("animation-text").value, "已清除基础提示词覆盖，回退到插件配置/内置提示词"));
+  $("animation-save").addEventListener("click", () => savePrompts($("prompt-text").value, $("animation-text").value, "动图时序说明已保存，之后识别动图将使用它"));
+  $("animation-clear").addEventListener("click", () => savePrompts($("prompt-text").value, "", "已清除动图说明覆盖，回退到内置说明"));
+  $("usage-refresh").addEventListener("click", loadUsage);
 
   /* ---------- 启动 ---------- */
   try {
     await window.maibot.ready;
-    await Promise.all([loadList(), loadPrompt()]);
+    await loadList();
   } catch (err) {
     setStateText("页面初始化失败：" + (err && err.message ? err.message : String(err)));
   }

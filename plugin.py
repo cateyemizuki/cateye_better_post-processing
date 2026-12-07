@@ -255,7 +255,7 @@ from .modules.requirements import (
 # 内置总结提示词（跨聊私聊回忆）：配置默认值直接暴露**全文**，清空则回退到它（见 summarizer）。
 from .summarizer import DEFAULT_SUMMARY_PROMPT
 
-SUPPORTED_CONFIG_VERSION = "2.6.0"
+SUPPORTED_CONFIG_VERSION = "2.6.2"
 
 # 项目根目录（插件位于 <root>/plugins/<plugin_dir>/，用于定位宿主 depends-data 里的字频表）
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -5280,6 +5280,9 @@ class BetterPostProcessingPlugin(
         插件位于 ``<root>/plugins/<plugin_dir>/``，所以自身路径往上推就是宿主根；再用
         ``ctx.paths.data_dir`` / ``runtime_dir`` 作额外线索（部署布局可能不同）。
         判据用稳定标记 ``bot.py`` + ``data/``（参考 ``image-relook`` 插件的做法）。
+        2.6.2：无 ``bot.py`` 标记的部署形态（多 Bot 实例子目录、打包安装等）回退用
+        宿主提供的 ``data_dir`` 推导实例根——``data_dir`` 本身与其父目录都作为可信根，
+        路径包含校验仍然生效。
         """
         if self._host_roots:
             return self._host_roots
@@ -5304,6 +5307,16 @@ class BetterPostProcessingPlugin(
                 if parent == current:
                     break
                 current = parent
+        if not roots:
+            data_dir = getattr(paths, "data_dir", None) if paths is not None else None
+            if data_dir:
+                try:
+                    resolved = Path(str(data_dir)).resolve()
+                    for candidate in (resolved, resolved.parent):
+                        if candidate.is_dir() and candidate not in roots:
+                            roots.append(candidate)
+                except OSError:
+                    pass
         if not roots:
             self.ctx.logger.debug("未发现宿主根目录：按 hash 读图片文件不可用（其余取图方式照常）")
         self._host_roots = roots
@@ -5360,6 +5373,14 @@ class BetterPostProcessingPlugin(
                 loaded = await asyncio.to_thread(self._read_image_file, images_dir / f"{normalized_hash}.{ext}")
                 if loaded is not None:
                     return loaded
+        # 2.6.2：data_dir 名字不是 "data" 的部署（自定义数据目录）直接按 data_dir/images 找。
+        data_dir = getattr(getattr(self.ctx, "paths", None), "data_dir", None)
+        if data_dir:
+            images_dir = Path(str(data_dir)) / "images"
+            for ext in _IMAGE_FILE_EXTS:
+                loaded = await asyncio.to_thread(self._read_image_file, images_dir / f"{normalized_hash}.{ext}")
+                if loaded is not None:
+                    return loaded
         try:
             rows = await self.ctx.db.query(
                 "Images",
@@ -5405,19 +5426,38 @@ class BetterPostProcessingPlugin(
         self._enqueue_emoji_meaning(image_hash, description, force=True)
 
     async def _generate_emoji_meaning(
-        self, description: str, image_base64: str, image_format: str, *, animated: bool = False
+        self, description: str, image_base64: str, image_format: str, *, animated: bool = False,
+        image_hash: str = "",
     ) -> str:
-        """调用视觉模型生成一条表情包的准确含义。"""
+        """调用视觉模型生成一条表情包的准确含义，并登记本次 token 消耗。"""
         cfg = self.config.emoji_meaning
         # 提示词优先级：维护页覆盖 > 配置项 > 内置默认（维护页可清空覆盖回退）。
         override = self._meaning_store.get_prompt_override() if self._meaning_store is not None else ""
         prompt_text = override or cfg.generation_prompt.strip() or DEFAULT_GENERATION_PROMPT
-        messages = build_generation_messages(prompt_text, image_base64, image_format, animated=animated)
+        # 动图与静态图共用基础提示词；时序拼图阅读说明单独可覆盖（2.6.1）。
+        animation_override = self._meaning_store.get_animation_override() if self._meaning_store is not None else ""
+        messages = build_generation_messages(
+            prompt_text, image_base64, image_format, animated=animated, animation_guidance=animation_override
+        )
         result = await self.ctx.llm.generate(messages, model=cfg.model_task, max_tokens=cfg.max_tokens)
         if not isinstance(result, dict):
             raise RuntimeError(f"llm.generate 返回形态异常: {type(result).__name__}")
         if result.get("success") is False:
             raise RuntimeError(str(result.get("error") or "llm.generate 执行失败"))
+        if self._meaning_store is not None:
+            try:
+                self._meaning_store.record_token_usage(
+                    image_hash,
+                    animated=animated,
+                    model_name=str(result.get("model_name") or ""),
+                    prompt_tokens=result.get("prompt_tokens") or 0,
+                    completion_tokens=result.get("completion_tokens") or 0,
+                    total_tokens=result.get("total_tokens") or 0,
+                    cache_hit_tokens=result.get("prompt_cache_hit_tokens") or 0,
+                    cache_miss_tokens=result.get("prompt_cache_miss_tokens") or 0,
+                )
+            except Exception as exc:
+                self.ctx.logger.debug("登记含义生成 token 用量失败: %s", exc)
         text = " ".join(str(result.get("response") or "").split())
         if not text:
             raise RuntimeError("视觉模型返回空描述")

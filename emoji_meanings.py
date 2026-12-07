@@ -421,11 +421,17 @@ def extract_emoji_descriptions_from_message(message: Dict[str, Any]) -> List[str
 
 
 def build_generation_messages(
-    prompt_text: str, image_base64: str, image_format: str, *, animated: bool = False
+    prompt_text: str, image_base64: str, image_format: str, *, animated: bool = False,
+    animation_guidance: str = "",
 ) -> List[Dict[str, Any]]:
-    """构造视觉模型生成含义的多模态 prompt（``ctx.llm.generate`` 兼容格式）。"""
+    """构造视觉模型生成含义的多模态 prompt（``ctx.llm.generate`` 兼容格式）。
+
+    动图与静态图共用同一条基础提示词；动图额外追加时序拼图阅读说明
+    （``animation_guidance`` 非空时用传入值，否则用内置 ``ANIMATION_GENERATION_GUIDANCE``）。
+    """
     if animated:
-        prompt_text = f"{prompt_text}\n\n{ANIMATION_GENERATION_GUIDANCE}"
+        guidance = " ".join(str(animation_guidance or "").split()) or ANIMATION_GENERATION_GUIDANCE
+        prompt_text = f"{prompt_text}\n\n{guidance}"
     return [
         {
             "role": "user",
@@ -465,6 +471,23 @@ class EmojiMeaningStore:
         )
         self._ensure_last_used_column()
         self._ensure_webui_columns()
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS meaning_token_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                image_hash TEXT NOT NULL DEFAULT '',
+                ts REAL NOT NULL,
+                animated INTEGER NOT NULL DEFAULT 0,
+                model_name TEXT NOT NULL DEFAULT '',
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_miss_tokens INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        self._conn.execute("CREATE INDEX IF NOT EXISTS ix_meaning_token_usage_ts ON meaning_token_usage(ts)")
         self._conn.commit()
 
     def _ensure_last_used_column(self) -> None:
@@ -962,6 +985,89 @@ class EmojiMeaningStore:
                 )
             else:
                 conn.execute("DELETE FROM meaning_metadata WHERE key = 'generation_prompt_override'")
+
+    def get_animation_override(self) -> str:
+        """维护页保存的动图时序说明覆盖（空串表示未设置，回退内置说明）。"""
+        row = self._require_conn().execute(
+            "SELECT value FROM meaning_metadata WHERE key = 'animation_guidance_override'"
+        ).fetchone()
+        return str(row[0]) if row else ""
+
+    def set_animation_override(self, text: str) -> None:
+        """保存/清除维护页的动图时序说明覆盖（空文本清除，回退内置说明）。"""
+        normalized = " ".join(str(text or "").split())
+        conn = self._require_conn()
+        with conn:
+            if normalized:
+                conn.execute(
+                    "INSERT INTO meaning_metadata (key, value) VALUES ('animation_guidance_override', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (normalized,),
+                )
+            else:
+                conn.execute("DELETE FROM meaning_metadata WHERE key = 'animation_guidance_override'")
+
+    def record_token_usage(
+        self,
+        image_hash: str,
+        *,
+        animated: bool,
+        model_name: str = "",
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        total_tokens: int = 0,
+        cache_hit_tokens: int = 0,
+        cache_miss_tokens: int = 0,
+    ) -> None:
+        """登记一次含义生成的 token 消耗（2.6.1，供维护页用量统计）。"""
+        conn = self._require_conn()
+        with conn:
+            conn.execute(
+                "INSERT INTO meaning_token_usage"
+                " (image_hash, ts, animated, model_name, prompt_tokens, completion_tokens,"
+                "  total_tokens, cache_hit_tokens, cache_miss_tokens)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(image_hash or "").strip(), time.time(), 1 if animated else 0,
+                    str(model_name or ""), max(0, int(prompt_tokens or 0)),
+                    max(0, int(completion_tokens or 0)), max(0, int(total_tokens or 0)),
+                    max(0, int(cache_hit_tokens or 0)), max(0, int(cache_miss_tokens or 0)),
+                ),
+            )
+
+    def token_usage_stats(self, now: float) -> Dict[str, Dict[str, int]]:
+        """按 24 小时 / 7 天 / 30 天 / 累计四个窗口聚合 token 消耗。
+
+        统计自 2.6.1 升级后开始记录（此前的生成没有用量数据）。
+        """
+        conn = self._require_conn()
+        windows = {
+            "24h": float(now) - 86400.0,
+            "7d": float(now) - 7 * 86400.0,
+            "30d": float(now) - 30 * 86400.0,
+            "all": None,
+        }
+        result: Dict[str, Dict[str, int]] = {}
+        for name, cutoff in windows.items():
+            clause = " WHERE ts >= ?" if cutoff is not None else ""
+            params = (cutoff,) if cutoff is not None else ()
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),"
+                " COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cache_hit_tokens), 0),"
+                " COALESCE(SUM(cache_miss_tokens), 0), COALESCE(SUM(animated), 0)"
+                f" FROM meaning_token_usage{clause}",
+                params,
+            ).fetchone()
+            result[name] = {
+                "calls": int(row[0]),
+                "prompt_tokens": int(row[1]),
+                "completion_tokens": int(row[2]),
+                "total_tokens": int(row[3]),
+                "cache_hit_tokens": int(row[4]),
+                "cache_miss_tokens": int(row[5]),
+                "animated_calls": int(row[6]),
+            }
+        return result
 
     def export_json(self) -> str:
         """导出全部记录为 JSON 文本（调试/查看用）。"""
