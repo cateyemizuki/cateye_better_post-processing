@@ -255,7 +255,7 @@ from .modules.requirements import (
 # 内置总结提示词（跨聊私聊回忆）：配置默认值直接暴露**全文**，清空则回退到它（见 summarizer）。
 from .summarizer import DEFAULT_SUMMARY_PROMPT
 
-SUPPORTED_CONFIG_VERSION = "2.6.2"
+SUPPORTED_CONFIG_VERSION = "2.6.3"
 
 # 项目根目录（插件位于 <root>/plugins/<plugin_dir>/，用于定位宿主 depends-data 里的字频表）
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -5308,6 +5308,28 @@ class BetterPostProcessingPlugin(
                     break
                 current = parent
         if not roots:
+            # 2.6.3：标准布局 data/plugins/<id> 与 temp/plugins/<id> 向上找同时含
+            # data/ 与 plugins/ 的祖先 = Bot 实例根（与宿主 resolve_stored_image_path
+            # 的 PROJECT_ROOT 同口径），不依赖 bot.py 标记。
+            for attr in ("data_dir", "runtime_dir"):
+                value = getattr(paths, attr, None) if paths is not None else None
+                if not value:
+                    continue
+                try:
+                    current = Path(str(value)).resolve()
+                    for _ in range(4):
+                        if (current / "data").is_dir() and (current / "plugins").is_dir():
+                            if current not in roots:
+                                roots.append(current)
+                            break
+                        parent = current.parent
+                        if parent == current:
+                            break
+                        current = parent
+                except OSError:
+                    continue
+        if not roots:
+            # 最后回退（2.6.2）：非标准布局时把数据目录本身与其父目录作为可信根。
             data_dir = getattr(paths, "data_dir", None) if paths is not None else None
             if data_dir:
                 try:
